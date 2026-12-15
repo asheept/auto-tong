@@ -484,10 +484,7 @@ impl Tracker {
             || data.imported.get(key).copied() == Some(modified_secs),
             |installed| installed == fingerprint,
         );
-        if installed_match {
-            return false;
-        }
-        true
+        !installed_match
     }
 
     pub fn resolve_source(

@@ -301,12 +301,7 @@ fn should_skip_vanilla_entry(name: &str) -> bool {
         }
     }
     // 바이너리 런처 파일
-    if name.ends_with("_msa_credentials.bin")
-        || name.ends_with("_msa_credentials_microsoft_store.bin")
-    {
-        return true;
-    }
-    false
+    name.ends_with("_msa_credentials.bin") || name.ends_with("_msa_credentials_microsoft_store.bin")
 }
 
 /// 바닐라 zip의 루트 프리픽스 감지 (예: ".minecraft/" 또는 "폴더명/.minecraft/")
