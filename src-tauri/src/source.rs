@@ -20,7 +20,7 @@ pub struct SourceIdentity {
     pub suggested_instance_id: String,
 }
 
-fn normalized_root(root: &Path) -> Result<String, String> {
+pub(crate) fn normalized_root(root: &Path) -> Result<String, String> {
     let path = fs::canonicalize(root).map_err(|e| format!("원본 루트 확인 실패: {e}"))?;
     let text = path
         .to_str()
@@ -32,8 +32,15 @@ fn normalized_root(root: &Path) -> Result<String, String> {
 }
 
 pub fn identify(root: &Path, relative: &str, stem: &str) -> Result<SourceIdentity, String> {
+    identify_in(&normalized_root(root)?, relative, stem)
+}
+
+pub(crate) fn identify_in(
+    root: &str,
+    relative: &str,
+    stem: &str,
+) -> Result<SourceIdentity, String> {
     crate::import_path::safe_relative(relative)?;
-    let root = normalized_root(root)?;
     let relative_path = relative.replace('\\', "/");
     #[cfg(target_os = "windows")]
     let relative_path = relative_path.to_lowercase();
@@ -57,13 +64,13 @@ pub fn identify(root: &Path, relative: &str, stem: &str) -> Result<SourceIdentit
     crate::import_path::safe_relative(&suggested_instance_id)?;
     Ok(SourceIdentity {
         id,
-        root,
+        root: root.to_owned(),
         relative_path,
         suggested_instance_id,
     })
 }
 
-fn observed_metadata(path: &Path) -> Result<(u64, u128), String> {
+pub(crate) fn observed_metadata(path: &Path) -> Result<(u64, u128), String> {
     let metadata = fs::metadata(path).map_err(|e| format!("원본 파일 정보 읽기 실패: {e}"))?;
     if !metadata.is_file() {
         return Err("원본이 일반 파일이 아닙니다".into());
@@ -83,7 +90,20 @@ pub struct SourceSnapshot {
     pub fingerprint: Fingerprint,
 }
 
-fn sha256_file(path: &Path) -> Result<String, String> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ReadStep {
+    Checking,
+    Copying,
+    Verifying,
+}
+
+fn sha256_file(
+    path: &Path,
+    step: ReadStep,
+    progress: &mut impl FnMut(ReadStep, u64) -> Result<(), String>,
+) -> Result<String, String> {
+    let mut bytes = 0u64;
+    progress(step, 0)?;
     let mut input = fs::File::open(path).map_err(|e| format!("원본 해시 열기 실패: {e}"))?;
     let mut hash = Sha256::new();
     let mut buffer = [0u8; 64 * 1024];
@@ -95,18 +115,22 @@ fn sha256_file(path: &Path) -> Result<String, String> {
             break;
         }
         hash.update(&buffer[..count]);
+        bytes += count as u64;
+        progress(step, bytes)?;
     }
     Ok(format!("{:x}", hash.finalize()))
 }
 
-/// A cheap identity check for already imported archives. A changed archive is
-/// still copied and validated by `snapshot_when_stable` before installation.
-pub fn probe_fingerprint(path: &Path) -> Result<Option<Fingerprint>, String> {
+/// Compare same-size candidates without writing a temporary copy.
+pub(crate) fn probe_with(
+    path: &Path,
+    progress: &mut impl FnMut(ReadStep, u64) -> Result<(), String>,
+) -> Result<Option<Fingerprint>, String> {
     let (size, modified_nanos) = observed_metadata(path)?;
     if size == 0 {
         return Ok(None);
     }
-    let sha256 = sha256_file(path)?;
+    let sha256 = sha256_file(path, ReadStep::Checking, progress)?;
     if observed_metadata(path)? != (size, modified_nanos) {
         return Ok(None);
     }
@@ -117,13 +141,14 @@ pub fn probe_fingerprint(path: &Path) -> Result<Option<Fingerprint>, String> {
     }))
 }
 
-fn copy_snapshot_with(
+fn copy_verified(
     path: &Path,
-    mut after_chunk: impl FnMut(),
-) -> Result<SourceSnapshot, String> {
+    progress: &mut impl FnMut(ReadStep, u64) -> Result<(), String>,
+) -> Result<Option<SourceSnapshot>, String> {
+    progress(ReadStep::Copying, 0)?;
     let (size, modified_nanos) = observed_metadata(path)?;
     if size == 0 {
-        return Err("빈 원본 파일은 가져오지 않습니다".into());
+        return Ok(None);
     }
     let name = path.file_name().ok_or("원본 파일 이름 없음")?;
     let directory = tempfile::Builder::new()
@@ -149,7 +174,7 @@ fn copy_snapshot_with(
             .map_err(|e| format!("원본 snapshot 쓰기 실패: {e}"))?;
         hash.update(&buffer[..count]);
         copied += count as u64;
-        after_chunk();
+        progress(ReadStep::Copying, copied)?;
     }
     output
         .sync_all()
@@ -159,11 +184,12 @@ fn copy_snapshot_with(
     if copied != size
         || after_size != size
         || after_modified != modified_nanos
-        || sha256_file(path)? != copied_hash
+        || sha256_file(path, ReadStep::Verifying, progress)? != copied_hash
+        || observed_metadata(path)? != (size, modified_nanos)
     {
-        return Err("복사 중 원본이 바뀌었습니다. 동기화 완료 후 다시 시도합니다".into());
+        return Ok(None);
     }
-    Ok(SourceSnapshot {
+    Ok(Some(SourceSnapshot {
         _directory: directory,
         archive,
         fingerprint: Fingerprint {
@@ -171,16 +197,51 @@ fn copy_snapshot_with(
             modified_nanos,
             sha256: copied_hash,
         },
-    })
+    }))
 }
 
-pub async fn snapshot_when_stable(path: &Path) -> Result<Option<SourceSnapshot>, String> {
-    let before = observed_metadata(path)?;
-    tokio::time::sleep(Duration::from_secs(1)).await;
-    if observed_metadata(path)? != before {
+/// All candidates begin stabilizing as soon as their metadata is observed.
+/// Reading earlier files counts towards the one-second quiet window.
+pub(crate) async fn snapshot_when_stable(
+    path: &Path,
+    before: (u64, u128),
+    since: std::time::Instant,
+    progress: &mut impl FnMut(ReadStep, u64) -> Result<(), String>,
+) -> Result<Option<SourceSnapshot>, String> {
+    tokio::time::sleep_until((since + Duration::from_secs(1)).into()).await;
+    if observed_metadata(path)? != before || before.0 == 0 {
         return Ok(None);
     }
-    copy_snapshot_with(path, || {}).map(Some)
+    let Some(snapshot) = copy_verified(path, progress)? else {
+        return Ok(None);
+    };
+    if (
+        snapshot.fingerprint.size,
+        snapshot.fingerprint.modified_nanos,
+    ) != before
+    {
+        return Ok(None);
+    }
+    Ok(Some(snapshot))
+}
+
+#[cfg(test)]
+pub fn probe_fingerprint(path: &Path) -> Result<Option<Fingerprint>, String> {
+    probe_with(path, &mut |_, _| Ok(()))
+}
+
+#[cfg(test)]
+fn copy_snapshot_with(
+    path: &Path,
+    mut after_chunk: impl FnMut(),
+) -> Result<SourceSnapshot, String> {
+    copy_verified(path, &mut |step, n| {
+        if step == ReadStep::Copying && n > 0 {
+            after_chunk();
+        }
+        Ok(())
+    })?
+    .ok_or_else(|| "복사 중 원본이 바뀌었습니다".into())
 }
 
 pub fn observed_seconds(fingerprint: &Fingerprint) -> u64 {
@@ -269,6 +330,90 @@ mod tests {
         .err()
         .unwrap();
         assert!(error.contains("복사 중 원본이 바뀌었습니다"));
+    }
+
+    #[tokio::test]
+    async fn snapshot_reads_a_new_archive_in_two_passes_and_stops_on_interruption() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("world.zip");
+        let original = vec![0x55; 128 * 1024 + 5];
+        fs::write(&path, &original).unwrap();
+        let metadata = observed_metadata(&path).unwrap();
+        let since = std::time::Instant::now() - Duration::from_secs(2);
+        let mut passes = Vec::new();
+        let mut copied = 0;
+        let mut verified = 0;
+        let snapshot = snapshot_when_stable(&path, metadata, since, &mut |step, n| {
+            if n == 0 {
+                passes.push(step);
+            }
+            match step {
+                ReadStep::Copying => copied = n,
+                ReadStep::Verifying => verified = n,
+                ReadStep::Checking => panic!("unexpected extra probe"),
+            }
+            Ok(())
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(passes, [ReadStep::Copying, ReadStep::Verifying]);
+        assert_eq!((copied, verified), (metadata.0, metadata.0));
+        assert_eq!(fs::read(&snapshot.archive).unwrap(), original);
+        let archive = snapshot.archive.clone();
+        drop(snapshot);
+        assert!(!archive.exists());
+        let mut chunks = 0;
+        let aborted = snapshot_when_stable(&path, metadata, since, &mut |step, n| {
+            assert_eq!(step, ReadStep::Copying);
+            if n > 0 {
+                chunks += 1;
+                return Err("interrupted".into());
+            }
+            Ok(())
+        })
+        .await;
+        assert!(matches!(aborted,Err(reason) if reason=="interrupted"));
+        assert_eq!(chunks, 1);
+        assert_eq!(fs::read(&path).unwrap(), original);
+    }
+
+    #[tokio::test]
+    async fn change_mid_copy_is_a_retryable_deferral() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("pack.zip");
+        fs::write(&source, b"first").unwrap();
+        let observed = observed_metadata(&source).unwrap();
+        let mut updated = false;
+        let result = snapshot_when_stable(
+            &source,
+            observed,
+            std::time::Instant::now() - Duration::from_secs(2),
+            &mut |step, n| {
+                if step == ReadStep::Copying && n > 0 && !updated {
+                    fs::write(&source, b"new version").unwrap();
+                    updated = true;
+                }
+                Ok(())
+            },
+        )
+        .await;
+        assert!(updated && result.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn changing_during_the_quiet_window_defers_before_copying() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pack.mrpack");
+        fs::write(&path, b"half").unwrap();
+        let observed = observed_metadata(&path).unwrap();
+        fs::write(&path, b"finished").unwrap();
+        let since = std::time::Instant::now() - Duration::from_secs(2);
+        let result = snapshot_when_stable(&path, observed, since, &mut |_, _| {
+            panic!("unstable archive must not be copied")
+        })
+        .await;
+        assert!(result.unwrap().is_none());
     }
 
     #[test]

@@ -1,6 +1,7 @@
 use std::fs;
-use std::io::{self, Read};
+use std::io::Read;
 use std::path::Path;
+use tokio_util::sync::CancellationToken;
 
 use serde::Deserialize;
 use sha2::{Digest, Sha512};
@@ -8,7 +9,8 @@ use tokio::io::AsyncWriteExt;
 
 use crate::confined_output::ConfinedOutput;
 use crate::import_path::{safe_relative, OutputNames};
-use crate::zip_util::{check_archive_limits, decode_zip_name, DEFAULT_ZIP_LIMITS};
+use crate::job::check_cancelled;
+use crate::zip_util::{check_limits_with_cancel, copy_entry, decode_zip_name, DEFAULT_ZIP_LIMITS};
 
 const MAX_DOWNLOAD_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_PACK_DOWNLOAD_BYTES: u64 = 4 * 1024 * 1024 * 1024;
@@ -75,15 +77,53 @@ pub fn is_mrpack(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
-/// mrpack을 PrismLauncher 인스턴스로 설치
+#[derive(Debug)]
+pub(crate) struct InstallError {
+    pub message: String,
+    pub transient: bool,
+}
+
+impl From<String> for InstallError {
+    fn from(message: String) -> Self {
+        Self {
+            message,
+            transient: false,
+        }
+    }
+}
+
+#[cfg(test)]
 pub async fn install_mrpack<F>(
     mrpack_path: &Path,
     instances_dir: &Path,
     instance_name: &str,
     on_progress: F,
-) -> Result<(), String>
+) -> Result<(), InstallError>
 where
-    F: Fn(usize, usize, &str),
+    F: Fn(u64, u64, &str),
+{
+    install_mrpack_cancellable(
+        mrpack_path,
+        instances_dir,
+        instance_name,
+        &CancellationToken::new(),
+        None,
+        on_progress,
+    )
+    .await
+}
+
+/// mrpack을 PrismLauncher 인스턴스로 설치
+pub(crate) async fn install_mrpack_cancellable<F>(
+    mrpack_path: &Path,
+    instances_dir: &Path,
+    instance_name: &str,
+    cancel: &CancellationToken,
+    installed_instances: Option<&Path>,
+    on_progress: F,
+) -> Result<(), InstallError>
+where
+    F: Fn(u64, u64, &str),
 {
     install_mrpack_with_timeouts(
         mrpack_path,
@@ -91,6 +131,8 @@ where
         instance_name,
         on_progress,
         DEFAULT_HTTP_TIMEOUTS,
+        cancel,
+        installed_instances,
     )
     .await
 }
@@ -101,13 +143,15 @@ async fn install_mrpack_with_timeouts<F>(
     instance_name: &str,
     on_progress: F,
     timeouts: HttpTimeouts,
-) -> Result<(), String>
+    cancel: &CancellationToken,
+    installed_instances: Option<&Path>,
+) -> Result<(), InstallError>
 where
-    F: Fn(usize, usize, &str),
+    F: Fn(u64, u64, &str),
 {
     let file = fs::File::open(mrpack_path).map_err(|e| format!("mrpack 파일 열기 실패: {}", e))?;
     let mut archive = zip::ZipArchive::new(file).map_err(|e| format!("mrpack 읽기 실패: {}", e))?;
-    check_archive_limits(&mut archive, DEFAULT_ZIP_LIMITS)?;
+    check_limits_with_cancel(&mut archive, DEFAULT_ZIP_LIMITS, cancel)?;
 
     // 1. modrinth.index.json 파싱
     let index = {
@@ -126,18 +170,22 @@ where
         return Err(format!(
             "지원하지 않는 MRPACK 형식: version={}, game={}",
             index.format_version, index.game
-        ));
+        )
+        .into());
     }
     if index
         .dependencies
         .get("minecraft")
         .is_none_or(|version| version.trim().is_empty())
     {
-        return Err("MRPACK에 Minecraft 버전이 없습니다".to_string());
+        return Err("MRPACK에 Minecraft 버전이 없습니다".to_string().into());
     }
-    for key in index.dependencies.keys() {
+    for (key, version) in &index.dependencies {
+        if version.trim().is_empty() {
+            return Err(format!("MRPACK의 {key} 버전이 비어 있습니다.").into());
+        }
         if key != "minecraft" && crate::launcher_meta::loader_uid(key).is_none() {
-            return Err(format!("지원하지 않는 MRPACK 의존성: {key}"));
+            return Err(format!("지원하지 않는 MRPACK 의존성: {key}").into());
         }
     }
     if index
@@ -147,7 +195,9 @@ where
         .count()
         > 1
     {
-        return Err("MRPACK에 모드 로더를 두 개 이상 지정할 수 없습니다".to_string());
+        return Err("MRPACK에 모드 로더를 두 개 이상 지정할 수 없습니다"
+            .to_string()
+            .into());
     }
     let mut total_download_bytes = 0u64;
     let mut manifest_names = OutputNames::default();
@@ -159,42 +209,43 @@ where
             .as_ref()
             .is_none_or(|hash| hash.len() != 128 || !hash.bytes().all(|b| b.is_ascii_hexdigit()))
         {
-            return Err(format!("유효한 SHA-512 해시가 없습니다: {}", file.path));
+            return Err(format!("유효한 SHA-512 해시가 없습니다: {}", file.path).into());
         }
         if file.env.as_ref().and_then(|env| env.client.as_deref()) != Some("unsupported")
             && file.downloads.is_empty()
         {
-            return Err(format!("필수 파일 다운로드 URL 없음: {}", file.path));
+            return Err(format!("필수 파일 다운로드 URL 없음: {}", file.path).into());
         }
         let file_size = file
             .file_size
             .ok_or_else(|| format!("파일 크기가 없습니다: {}", file.path))?;
         if file_size > MAX_DOWNLOAD_BYTES {
-            return Err(format!("파일 크기 제한 초과: {}", file.path));
+            return Err(format!("파일 크기 제한 초과: {}", file.path).into());
         }
         if file.env.as_ref().and_then(|env| env.client.as_deref()) != Some("unsupported") {
             total_download_bytes = total_download_bytes
                 .checked_add(file_size)
                 .ok_or_else(|| "팩 다운로드 크기 계산 범위 초과".to_string())?;
             if total_download_bytes > MAX_PACK_DOWNLOAD_BYTES {
-                return Err("팩 다운로드 크기 제한 초과".to_string());
+                return Err("팩 다운로드 크기 제한 초과".to_string().into());
             }
         }
         if let Some(client) = file.env.as_ref().and_then(|env| env.client.as_deref()) {
             if !matches!(client, "required" | "optional" | "unsupported") {
-                return Err(format!("유효하지 않은 클라이언트 환경: {}", file.path));
+                return Err(format!("유효하지 않은 클라이언트 환경: {}", file.path).into());
             }
         }
         for address in &file.downloads {
             let url = reqwest::Url::parse(address)
                 .map_err(|error| format!("유효하지 않은 다운로드 URL {}: {}", file.path, error))?;
             if !permitted_download_url(&url) {
-                return Err(format!("HTTPS 다운로드 URL이 아닙니다: {}", file.path));
+                return Err(format!("HTTPS 다운로드 URL이 아닙니다: {}", file.path).into());
             }
         }
     }
     let mut override_names = [OutputNames::default(), OutputNames::default()];
     for i in 0..archive.len() {
+        check_cancelled(cancel)?;
         let entry = archive
             .by_index(i)
             .map_err(|error| format!("zip 엔트리 오류: {error}"))?;
@@ -255,6 +306,9 @@ where
         .build()
         .map_err(|e| format!("HTTP 클라이언트 생성 실패: {}", e))?;
 
+    let installed = installed_instances.map(ConfinedOutput::open).transpose()?;
+    let mut finished_bytes = 0u64;
+    let mut last_file = String::new();
     for (i, mod_file) in client_files.iter().enumerate() {
         let file_name = Path::new(&mod_file.path)
             .file_name()
@@ -262,26 +316,44 @@ where
             .to_string_lossy()
             .to_string();
 
-        on_progress(i, total_files, &file_name);
-
-        if cached_file_matches(&minecraft_output, &mod_file.path, mod_file)? {
+        let size = mod_file.file_size.unwrap_or(0);
+        check_cancelled(cancel)?;
+        if reuse_verified(
+            &minecraft_output,
+            installed.as_ref(),
+            instance_name,
+            mod_file,
+            cancel,
+        )? {
+            finished_bytes += size;
             log::info!("해시가 일치하는 기존 파일 재사용: {}", file_name);
             continue;
         }
 
+        last_file.clone_from(&file_name);
+        let mut high_water = (finished_bytes * 100)
+            .checked_div(total_download_bytes)
+            .unwrap_or(0);
+        if total_download_bytes > 0 && high_water < 100 {
+            on_progress(finished_bytes, total_download_bytes, &file_name);
+        }
         log::info!("다운로드 중 [{}/{}]: {}", i + 1, total_files, file_name);
 
         let mut errors = Vec::new();
+        let mut transient = false;
         let mut verified_file = None;
         for url in &mod_file.downloads {
             let mut response = match client.get(url).send().await {
                 Ok(response) => response,
                 Err(error) => {
+                    transient |= error.is_timeout() || error.is_connect() || error.is_request();
                     errors.push(format!("{}: {}", url, error));
                     continue;
                 }
             };
             if !response.status().is_success() {
+                transient |= response.status().is_server_error()
+                    || matches!(response.status().as_u16(), 408 | 425 | 429);
                 errors.push(format!("{}: HTTP {}", url, response.status()));
                 continue;
             }
@@ -323,9 +395,19 @@ where
                             transfer_error = Some(format!("파일 쓰기 실패: {error}"));
                             break;
                         }
+                        // One update per percent. A mirror retry must not double-count bytes.
+                        let current = finished_bytes + received;
+                        let pct = (current * 100)
+                            .checked_div(total_download_bytes)
+                            .unwrap_or(0);
+                        if pct > high_water && pct < 100 {
+                            high_water = pct;
+                            on_progress(current, total_download_bytes, &file_name);
+                        }
                     }
                     Ok(None) => break,
                     Err(error) => {
+                        transient = true;
                         transfer_error = Some(format!("전송 중단: {error}"));
                         break;
                     }
@@ -342,6 +424,7 @@ where
             }
             if received != mod_file.file_size.unwrap_or(0) {
                 minecraft_output.remove_file(&temp_name)?;
+                transient |= received < mod_file.file_size.unwrap_or(0);
                 errors.push(format!("{}: 파일 크기 불일치", url));
                 continue;
             }
@@ -354,8 +437,9 @@ where
             verified_file = Some(temp_name);
             break;
         }
-        let temp = verified_file.ok_or_else(|| {
-            if errors.is_empty() {
+        let temp = verified_file.ok_or_else(|| InstallError {
+            transient,
+            message: if errors.is_empty() {
                 format!("필수 파일 다운로드 URL 없음: {}", mod_file.path)
             } else {
                 format!(
@@ -363,7 +447,7 @@ where
                     mod_file.path,
                     errors.join("; ")
                 )
-            }
+            },
         })?;
 
         if minecraft_output.open_file(&mod_file.path)?.is_some() {
@@ -372,11 +456,14 @@ where
         minecraft_output
             .rename_file(&temp, &mod_file.path)
             .map_err(|error| format!("검증된 파일 저장 실패 {}: {}", file_name, error))?;
+        finished_bytes += size;
     }
 
     // 3. 공통 설정 위에 클라이언트 설정을 적용한다.
-    apply_overrides(&mut archive, &minecraft_output)?;
-    on_progress(total_files, total_files, "완료");
+    apply_overrides(&mut archive, &minecraft_output, cancel)?;
+    if total_download_bytes > 0 && !last_file.is_empty() {
+        on_progress(total_download_bytes, total_download_bytes, &last_file);
+    }
     log::info!("모드 다운로드 완료");
 
     // 4. mmc-pack.json 생성
@@ -490,9 +577,11 @@ fn generate_instance_cfg(
 fn apply_overrides(
     archive: &mut zip::ZipArchive<fs::File>,
     output: &ConfinedOutput,
+    cancel: &CancellationToken,
 ) -> Result<(), String> {
     for prefix in ["overrides/", "client-overrides/"] {
         for i in 0..archive.len() {
+            check_cancelled(cancel)?;
             let mut entry = archive
                 .by_index(i)
                 .map_err(|e| format!("zip 엔트리 오류: {e}"))?;
@@ -507,44 +596,74 @@ fn apply_overrides(
                 output.create_dir(relative)?;
             } else {
                 let mut file = output.create_file(relative, true)?;
-                io::copy(&mut entry, &mut file)
-                    .map_err(|e| format!("파일 쓰기 실패 {}: {e}", relative))?;
+                copy_entry(&mut entry, &mut file, cancel)
+                    .map_err(|e| format!("{relative}: {e}"))?;
             }
         }
     }
     Ok(())
 }
 
-fn cached_file_matches(
-    output: &ConfinedOutput,
-    path: &str,
+/// Reuse a matching local file while building a fresh stage. Only a complete
+/// copy with the manifest's exact size and SHA-512 can replace a download.
+fn reuse_verified(
+    stage: &ConfinedOutput,
+    installed: Option<&ConfinedOutput>,
+    instance_name: &str,
     file: &MrpackFile,
+    cancel: &CancellationToken,
 ) -> Result<bool, String> {
-    let expected_size = match file.file_size {
-        Some(size) => size,
-        None => return Ok(false),
+    let (Some(size), Some(expected)) = (file.file_size, file.hashes.sha512.as_deref()) else {
+        return Ok(false);
     };
-    let expected_hash = match file.hashes.sha512.as_deref() {
-        Some(hash) => hash,
-        None => return Ok(false),
+    let (mut reader, copy) = if let Some(local) = stage.open_file(&file.path)? {
+        (local, false)
+    } else if let Some(previous) = installed {
+        let prior = format!("{instance_name}/.minecraft/{}", file.path);
+        let Some(local) = previous.open_file(&prior)? else {
+            return Ok(false);
+        };
+        (local, true)
+    } else {
+        return Ok(false);
     };
-    let mut reader = match output.open_file(path)? {
-        Some(reader) => reader,
-        None => return Ok(false),
-    };
-    if reader.metadata().map_err(|error| error.to_string())?.len() != expected_size {
+    if reader.metadata().map_err(|err| err.to_string())?.len() != size {
         return Ok(false);
     }
+    let mut output = if copy {
+        Some(stage.create_file(&file.path, false)?)
+    } else {
+        None
+    };
     let mut hasher = Sha512::new();
+    let mut received = 0u64;
     let mut buffer = [0u8; 64 * 1024];
-    loop {
+    let valid = loop {
+        check_cancelled(cancel)?;
         match reader.read(&mut buffer) {
-            Ok(0) => break,
-            Ok(count) => hasher.update(&buffer[..count]),
-            Err(_) => return Ok(false),
+            Ok(0) => {
+                break received == size
+                    && format!("{:x}", hasher.finalize()).eq_ignore_ascii_case(expected)
+            }
+            Ok(count) => {
+                received += count as u64;
+                if received > size {
+                    break false;
+                }
+                hasher.update(&buffer[..count]);
+                if let Some(dest) = &mut output {
+                    std::io::Write::write_all(dest, &buffer[..count])
+                        .map_err(|e| format!("기존 모드 복사 실패 {}: {e}", file.path))?;
+                }
+            }
+            Err(_) => break false,
         }
+    };
+    drop(output);
+    if copy && !valid {
+        stage.remove_file(&file.path)?;
     }
-    Ok(format!("{:x}", hasher.finalize()).eq_ignore_ascii_case(expected_hash))
+    Ok(valid)
 }
 
 #[cfg(test)]
@@ -743,10 +862,12 @@ mod tests {
         let root = tempdir().unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}/stalled", listener.local_addr().unwrap());
+        let (sent, header) = std::sync::mpsc::channel();
         let worker = std::thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
             let mut request = [0u8; 1024];
             assert!(stream.read(&mut request).unwrap() > 0);
+            sent.send(Instant::now()).unwrap();
             stream
                 .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\nConnection: close\r\n\r\n")
                 .unwrap();
@@ -754,7 +875,6 @@ mod tests {
         });
         let archive = root.path().join("pack.mrpack");
         pack(&archive, vec![url]);
-        let started = Instant::now();
         let result = install_mrpack_with_timeouts(
             &archive,
             root.path(),
@@ -765,10 +885,26 @@ mod tests {
                 read: Duration::from_millis(100),
                 total: Duration::from_millis(500),
             },
+            &CancellationToken::new(),
+            None,
         )
         .await;
-        assert!(result.is_err());
-        assert!(started.elapsed() < Duration::from_millis(500));
+        // Measure the stalled read, excluding archive preparation and connection setup.
+        let elapsed = header
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap()
+            .elapsed();
+        let failure = result.unwrap_err();
+        assert!(
+            failure.transient && failure.message.contains("전송 중단"),
+            "{}",
+            failure.message
+        );
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "stalled body: {elapsed:?}"
+        );
+        println!("time from response headers to cancellation: {elapsed:?}");
         assert!(!root
             .path()
             .join("target/.minecraft/mods/required.jar")
@@ -861,6 +997,63 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn matching_mod_is_reused_in_a_fresh_stage_without_a_second_request() {
+        let root = tempdir().unwrap();
+        let original = root.path().join("installed");
+        let stage = root.path().join("stage");
+        fs::create_dir_all(&original).unwrap();
+        fs::create_dir_all(&stage).unwrap();
+        let archive = root.path().join("example.mrpack");
+        let (urls, server) = server(&[("200 OK", b"fixture")]);
+        pack(&archive, urls);
+        install_mrpack(&archive, &original, "pack", |_, _, _| {})
+            .await
+            .unwrap();
+        server.join().unwrap(); // no listener remains for a second request
+        install_mrpack_cancellable(
+            &archive,
+            &stage,
+            "pack",
+            &CancellationToken::new(),
+            Some(&original),
+            |_, _, _| panic!("unexpected download"),
+        )
+        .await
+        .unwrap();
+        let name = "pack/.minecraft/mods/required.jar";
+        assert_eq!(fs::read(stage.join(name)).unwrap(), b"fixture");
+        fs::write(stage.join(name), b"changed").unwrap();
+        assert_eq!(fs::read(original.join(name)).unwrap(), b"fixture");
+    }
+
+    #[tokio::test]
+    async fn wrong_hash_redownloads_into_stage_without_touching_the_previous_mod() {
+        let root = tempdir().unwrap();
+        let original = root.path().join("installed");
+        let stage = root.path().join("stage");
+        let name = "pack/.minecraft/mods/required.jar";
+        fs::create_dir_all(original.join("pack/.minecraft/mods")).unwrap();
+        fs::create_dir_all(&stage).unwrap();
+        fs::write(original.join(name), b"corrupt").unwrap();
+        let archive = root.path().join("example.mrpack");
+        let (urls, server) = server(&[("200 OK", b"fixture")]);
+        pack(&archive, urls);
+        install_mrpack_cancellable(
+            &archive,
+            &stage,
+            "pack",
+            &CancellationToken::new(),
+            Some(&original),
+            |_, _, _| {},
+        )
+        .await
+        .unwrap();
+        server.join().unwrap();
+        assert_eq!(fs::read(stage.join(name)).unwrap(), b"fixture");
+        assert_eq!(fs::read(original.join(name)).unwrap(), b"corrupt");
+    }
+
+    #[tokio::test]
     async fn same_size_bad_cache_is_replaced_after_hash_check() {
         let root = tempdir().unwrap();
         let (urls, worker) = server(&[("200 OK", b"fixture")]);
@@ -873,6 +1066,29 @@ mod tests {
         worker.join().unwrap();
         result.unwrap();
         assert_eq!(fs::read(target).unwrap(), b"fixture");
+    }
+
+    #[tokio::test]
+    async fn byte_progress_names_the_file_and_finishes_only_after_validation() {
+        for (body, valid) in [(b"fixture", true), (b"garbage", false)] {
+            let root = tempdir().unwrap();
+            let (urls, worker) = server(&[("200 OK", body)]);
+            let archive = root.path().join("pack.mrpack");
+            pack(&archive, urls);
+            let events = std::sync::Mutex::new(Vec::new());
+            let result = install_mrpack(&archive, root.path(), "target", |n, total, name| {
+                events.lock().unwrap().push((n, total, name.to_owned()));
+            })
+            .await;
+            worker.join().unwrap();
+            assert_eq!(result.is_ok(), valid);
+            let events = events.into_inner().unwrap();
+            assert_eq!(events.first().unwrap(), &(0, 7, "required.jar".to_owned()));
+            assert!(events
+                .iter()
+                .all(|(n, t, name)| n <= t && *t == 7 && name == "required.jar"));
+            assert_eq!(events.last().unwrap().0 == 7, valid);
+        }
     }
 
     #[tokio::test]
@@ -1004,5 +1220,30 @@ mod tests {
         assert!(permitted_download_url(
             &reqwest::Url::parse("https://cdn.modrinth.com/file").unwrap()
         ));
+    }
+
+    #[tokio::test]
+    async fn retries_only_transient_download_failures() {
+        for (status, bytes, transient) in [
+            ("503 Service Unavailable", &b"busy"[..], true),
+            ("429 Too Many Requests", b"wait", true),
+            ("404 Not Found", b"no", false),
+            ("200 OK", b"garbage", false),
+            ("200 OK", b"cut", true),
+        ] {
+            let temp = tempdir().unwrap();
+            let (urls, worker) = server(&[(status, bytes)]);
+            let archive = temp.path().join("pack.mrpack");
+            pack(&archive, urls);
+            let result = install_mrpack(&archive, temp.path(), "test", |_, _, _| {})
+                .await
+                .unwrap_err();
+            worker.join().unwrap();
+            assert_eq!(result.transient, transient, "{status}: {}", result.message);
+            assert!(!temp
+                .path()
+                .join("test/.minecraft/mods/required.jar")
+                .exists());
+        }
     }
 }

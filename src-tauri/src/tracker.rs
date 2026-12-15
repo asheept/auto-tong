@@ -8,6 +8,7 @@ use std::sync::Mutex;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HistoryItem {
     pub path: String,
+    pub source_root: Option<String>,
     pub status: String,
     pub timestamp: u64,
     pub installed: bool,
@@ -88,7 +89,49 @@ pub struct SourceMapping {
     pub history_key: String,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Decision {
+    Import,
+    Installed,
+    Cancelled,
+    ManualRetry,
+    RetryLater(u64),
+    HistoryUnavailable,
+}
+
+#[derive(Default)]
+pub(crate) struct ScanHint {
+    pub requested: bool,
+    pub known: bool,
+    pub same_size: bool,
+    pub changed: bool,
+}
+
+/// The lock is only held while claiming/releasing. A second click during
+/// installation must not be acknowledged and then erased by the first job.
+pub(crate) struct ActiveImport<'a> {
+    active: &'a Mutex<HashSet<String>>,
+    key: String,
+}
+
+impl Drop for ActiveImport<'_> {
+    fn drop(&mut self) {
+        self.active
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.key);
+    }
+}
+
+fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
 pub struct Tracker {
+    active: Mutex<HashSet<String>>,
     data: Mutex<ProcessedFiles>,
     /// Runtime-only fallback when a failed/cancelled attempt cannot be made durable.
     /// The latch is intentionally lost when the process restarts.
@@ -333,11 +376,12 @@ impl Tracker {
         Self::open_at(path)
     }
 
-    fn open_at(path: PathBuf) -> Result<Self, String> {
+    pub(crate) fn open_at(path: PathBuf) -> Result<Self, String> {
         if !path.exists() {
             return Ok(Self {
                 data: Mutex::new(ProcessedFiles::empty_v2()),
                 nonpersisted_failures: Mutex::new(NonpersistedFailures::default()),
+                active: Mutex::default(),
                 path,
                 #[cfg(test)]
                 fail_writes: std::sync::atomic::AtomicBool::new(false),
@@ -388,6 +432,7 @@ impl Tracker {
         let tracker = Self {
             data: Mutex::new(data),
             nonpersisted_failures: Mutex::new(NonpersistedFailures::default()),
+            active: Mutex::default(),
             path,
             #[cfg(test)]
             fail_writes: std::sync::atomic::AtomicBool::new(false),
@@ -428,63 +473,126 @@ impl Tracker {
         true
     }
 
-    pub fn needs_import_fingerprint(
-        &self,
-        key: &str,
-        fingerprint: &crate::source::Fingerprint,
-    ) -> bool {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
-        self.needs_import_fingerprint_at(key, fingerprint, now)
+    pub(crate) fn claim(&self, key: &str) -> Result<ActiveImport<'_>, String> {
+        let mut active = self.active.lock().map_err(|e| e.to_string())?;
+        if !active.insert(key.to_string()) {
+            return Err("이미 가져오고 있는 모드팩입니다.".into());
+        }
+        Ok(ActiveImport {
+            active: &self.active,
+            key: key.to_owned(),
+        })
     }
 
+    /// Hints only affect ordering and whether we can copy directly. A decision
+    /// to install always uses the hash of a verified local snapshot.
+    pub(crate) fn scan_hint(&self, id: &str, size: u64, modified: u128) -> ScanHint {
+        let failures = self
+            .nonpersisted_failures
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let data = self.data.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(mapping) = data.source_map.get(id) else {
+            return ScanHint::default();
+        };
+        let key = &mapping.history_key;
+        let prior = [
+            data.failed_fingerprints.get(key),
+            data.fingerprints.get(key),
+        ];
+        let same_size = prior.iter().flatten().any(|fp| fp.size == size);
+        let blocked = failures
+            .entries
+            .get(key)
+            .is_some_and(|previous| previous.size == size);
+        let known = blocked || data.failed.contains_key(key) || data.imported.contains_key(key);
+        ScanHint {
+            requested: !blocked && data.retry_requested.contains(key),
+            known,
+            same_size: blocked || same_size || (known && prior.iter().all(Option::is_none)),
+            changed: !prior
+                .iter()
+                .flatten()
+                .any(|fp| fp.size == size && fp.modified_nanos == modified),
+        }
+    }
+
+    pub(crate) fn decision(
+        &self,
+        key: &str,
+        fp: &crate::source::Fingerprint,
+        manual: bool,
+    ) -> Decision {
+        self.decision_at(key, fp, manual, now_secs())
+    }
+
+    #[cfg(test)]
+    pub fn needs_import_fingerprint(&self, key: &str, fp: &crate::source::Fingerprint) -> bool {
+        self.decision(key, fp, false) == Decision::Import
+    }
+
+    #[cfg(test)]
     fn needs_import_fingerprint_at(
         &self,
         key: &str,
-        fingerprint: &crate::source::Fingerprint,
+        fp: &crate::source::Fingerprint,
         now: u64,
     ) -> bool {
+        self.decision_at(key, fp, false, now) == Decision::Import
+    }
+
+    fn decision_at(
+        &self,
+        key: &str,
+        fingerprint: &crate::source::Fingerprint,
+        manual: bool,
+        now: u64,
+    ) -> Decision {
         let modified_secs = crate::source::observed_seconds(fingerprint);
-        let mut guard = match self.nonpersisted_failures.lock() {
-            Ok(guard) => guard,
-            Err(error) => {
-                log::error!("Tracker 비영속 실패 보호 락 획득 실패: {}", error);
-                return false;
-            }
+        let Ok(mut guard) = self.nonpersisted_failures.lock() else {
+            return Decision::HistoryUnavailable;
         };
         if guard.blocks(key, fingerprint) {
-            return false;
+            return Decision::HistoryUnavailable;
         }
-        let data = match self.data.lock() {
-            Ok(data) => data,
-            Err(error) => {
-                log::error!("Tracker 락 획득 실패: {}", error);
-                return false;
-            }
+        let Ok(data) = self.data.lock() else {
+            return Decision::HistoryUnavailable;
         };
         if data.retry_requested.contains(key) {
-            return true;
+            return Decision::Import;
         }
         let failed_match = data.failed_fingerprints.get(key).map_or_else(
             || data.failed.get(key).copied() == Some(modified_secs),
             |failed| same_content(failed, fingerprint),
         );
         if failed_match {
-            return data
-                .records
-                .get(key)
-                .and_then(|record| record.auto_retry.as_ref())
-                .is_some_and(|retry| {
-                    retry.attempts < MAX_AUTO_ATTEMPTS && now >= retry.next_retry_secs
-                });
+            let record = data.records.get(key);
+            if record
+                .and_then(|r| r.last_attempt.as_ref())
+                .is_some_and(|a| a.status == "cancelled")
+            {
+                return Decision::Cancelled;
+            }
+            return match record.and_then(|r| r.auto_retry.as_ref()) {
+                Some(_) if manual => Decision::Import,
+                Some(r) if r.attempts < MAX_AUTO_ATTEMPTS && now >= r.next_retry_secs => {
+                    Decision::Import
+                }
+                Some(r) if r.attempts < MAX_AUTO_ATTEMPTS => {
+                    Decision::RetryLater(r.next_retry_secs - now)
+                }
+                _ => Decision::ManualRetry,
+            };
         }
         let installed_match = data.fingerprints.get(key).map_or_else(
             || data.imported.get(key).copied() == Some(modified_secs),
-            |installed| installed == fingerprint,
+            |installed| same_content(installed, fingerprint),
         );
-        !installed_match
+        if installed_match {
+            Decision::Installed
+        } else {
+            Decision::Import
+        }
     }
 
     pub fn resolve_source(
@@ -513,29 +621,41 @@ impl Tracker {
                     legacy_names.insert(key.to_lowercase());
                 }
             }
-            let (instance_id, history_key) = if let Some(legacy_key) = legacy_key.filter(|_| !claimed) {
-                if legacy_names.len() != 1 || !instances_dir.join(legacy_stem).is_dir() {
-                    if let Some(record) = data.records.get_mut(&legacy_key) {
+            let mut occupied = filesystem_names;
+            occupied.extend(
+                data.source_map
+                    .iter()
+                    .filter(|(source_id, _)| *source_id != &identity.id)
+                    .map(|(_, mapping)| mapping.instance_id.to_lowercase()),
+            );
+            let new_id = || available_instance_id(&identity.suggested_instance_id, &occupied);
+            let (instance_id, history_key) = if let Some(key) = legacy_key.filter(|_| !claimed) {
+                let previous = instances_dir.join(legacy_stem);
+                if legacy_names.len() == 1 && previous.is_dir() {
+                    (legacy_stem.to_string(), key)
+                } else if legacy_names.len() == 1
+                    && !data.imported.contains_key(&key)
+                    && data.failed.contains_key(&key)
+                    && !previous.try_exists().map_err(|err| format!("이전 설치 위치 확인 실패: {err}"))?
+                {
+                    // A failed-only v1 record may never have created an instance.
+                    // Keep the failure key and allocate a free target for an explicit retry.
+                    (new_id()?, key)
+                } else {
+                    if let Some(record) = data.records.get_mut(&key) {
                         record.migration_pending = true;
                     }
                     return Err(format!("이전 이력의 인스턴스 매핑이 모호합니다: {}. 기존 인스턴스를 확인한 뒤 재가져오기를 지정하세요", identity.relative_path));
                 }
-                (legacy_stem.to_string(), legacy_key)
             } else {
-                let mut occupied = filesystem_names;
-                occupied.extend(
-                    data.source_map
-                        .iter()
-                        .filter(|(source_id, _)| *source_id != &identity.id)
-                        .map(|(_, mapping)| mapping.instance_id.to_lowercase()),
-                );
-                (
-                    available_instance_id(&identity.suggested_instance_id, &occupied)?,
-                    identity.id.clone(),
-                )
+                (new_id()?, identity.id.clone())
             };
-            let mapping = SourceMapping { root: identity.root.clone(),
-                relative_path: identity.relative_path.clone(), instance_id, history_key };
+            let mapping = SourceMapping {
+                root: identity.root.clone(),
+                relative_path: identity.relative_path.clone(),
+                instance_id,
+                history_key,
+            };
             data.source_map.insert(identity.id.clone(), mapping.clone());
             if let Some(record) = data.records.get_mut(&mapping.history_key) {
                 record.migration_pending = false;
@@ -573,7 +693,7 @@ impl Tracker {
         token: &str,
         fingerprint: Option<&crate::source::Fingerprint>,
     ) -> Result<(), String> {
-        self.update_with_guard(relative_path, None, |data| {
+        self.update_with_guard(relative_path, fingerprint, |data| {
             data.imported
                 .insert(relative_path.to_string(), modified_secs);
             data.failed.remove(relative_path);
@@ -618,17 +738,20 @@ impl Tracker {
         self.mark_failed_retryable_at(relative_path, modified_secs, fingerprint, false, 0)
     }
 
-    pub fn mark_failed_retryable(
+    pub fn mark_import_failed(
         &self,
         relative_path: &str,
         modified_secs: u64,
         fingerprint: &crate::source::Fingerprint,
+        retryable: bool,
     ) -> Result<(), String> {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
-        self.mark_failed_retryable_at(relative_path, modified_secs, Some(fingerprint), true, now)
+        self.mark_failed_retryable_at(
+            relative_path,
+            modified_secs,
+            Some(fingerprint),
+            retryable,
+            now_secs(),
+        )
     }
 
     fn mark_failed_retryable_at(
@@ -730,6 +853,13 @@ impl Tracker {
 
     /// 성공/실패 상태를 포함한 이력 반환
     pub fn get_history_with_status(&self) -> Vec<HistoryItem> {
+        // A mapped source can be retried even after the very first history
+        // write failed. Do not expose this temporary state as a saved install.
+        let unsaved = self
+            .nonpersisted_failures
+            .lock()
+            .map(|guard| guard.entries.keys().cloned().collect::<HashSet<_>>())
+            .unwrap_or_default();
         let data = match self.data.lock() {
             Ok(d) => d,
             Err(e) => {
@@ -738,8 +868,9 @@ impl Tracker {
             }
         };
         let mut items: Vec<HistoryItem> = Vec::new();
-        for record in data.records.values() {
-            if record.installed.is_none() && record.last_attempt.is_none() {
+        for (key, record) in &data.records {
+            let unrecorded = record.instance_id.is_some() && unsaved.contains(key);
+            if !unrecorded && record.installed.is_none() && record.last_attempt.is_none() {
                 continue;
             }
             let failed = record
@@ -752,8 +883,11 @@ impl Tracker {
                 .is_some_and(|attempt| attempt.status == "cancelled");
             items.push(HistoryItem {
                 path: record.relative_path.clone(),
+                source_root: record.source_root.clone(),
                 status: if record.migration_pending {
                     "migration_pending"
+                } else if unrecorded {
+                    "unrecorded"
                 } else if cancelled {
                     "cancelled"
                 } else if failed && record.installed.is_some() {
@@ -786,6 +920,10 @@ impl Tracker {
 
     /// 재가져오기 의도를 저장하며 기존 성공 설치 기록은 유지한다.
     pub fn request_reimport(&self, relative_path: &str) -> Result<(), String> {
+        let active = self.active.lock().map_err(|e| e.to_string())?;
+        if active.contains(relative_path) {
+            return Err("이미 가져오고 있는 모드팩입니다. 작업이 끝난 뒤 다시 시도하세요.".into());
+        }
         self.update_with_guard(relative_path, None, |data| {
             data.retry_requested.insert(relative_path.to_string());
             if let Some(record) = data.records.get_mut(relative_path) {
@@ -867,6 +1005,7 @@ mod tests {
         Tracker {
             data: Mutex::new(ProcessedFiles::default()),
             nonpersisted_failures: Mutex::new(NonpersistedFailures::default()),
+            active: Mutex::default(),
             path,
             fail_writes: std::sync::atomic::AtomicBool::new(false),
         }
@@ -1021,6 +1160,42 @@ mod tests {
             &fingerprint(1_000_000_000, "content"),
             0
         ));
+    }
+
+    #[test]
+    fn failed_first_install_record_blocks_a_loop_but_can_be_retried_when_storage_recovers() {
+        let dir = tempfile::tempdir().unwrap();
+        let tracker = at(dir.path().join("processed.json"));
+        let source = identity('a', "pack.zip", "pack-aaaa");
+        let mapping = tracker
+            .resolve_source(&source, "pack", &dir.path().join("instances"))
+            .unwrap();
+        let key = &mapping.history_key;
+        let fp = fingerprint(1_000_000_000, "contents");
+        tracker
+            .fail_writes
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(tracker
+            .mark_processed_with_fingerprint(key, 1, "failed-token", Some(&fp))
+            .is_err());
+        assert!(!tracker.is_committed(key, 1, "failed-token"));
+        assert_eq!(
+            tracker.decision(key, &fp, false),
+            Decision::HistoryUnavailable
+        );
+        assert_eq!(
+            tracker.decision(key, &fp, true),
+            Decision::HistoryUnavailable
+        );
+        let items = tracker.get_history_with_status();
+        assert_eq!(items[0].status, "unrecorded");
+        assert!(!items[0].installed);
+        assert!(tracker.request_reimport(key).is_err());
+        tracker
+            .fail_writes
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        tracker.request_reimport(key).unwrap();
+        assert_eq!(tracker.decision(key, &fp, false), Decision::Import);
     }
 
     #[test]
@@ -1296,6 +1471,33 @@ mod tests {
     }
 
     #[test]
+    fn failed_only_legacy_record_without_a_target_keeps_its_failure_and_gets_a_retry_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let instances = dir.path().join("instances");
+        fs::create_dir_all(instances.join("pack-aaaa")).unwrap();
+        let tracker = at(dir.path().join("processed.json"));
+        tracker.mark_failed("pack.zip", 2).unwrap();
+        let id = identity('a', "pack.zip", "pack-aaaa");
+        let mapping = tracker.resolve_source(&id, "pack", &instances).unwrap();
+        assert_eq!(mapping.history_key, "pack.zip");
+        assert_ne!(mapping.instance_id, "pack-aaaa");
+        assert!(!instances.join(&mapping.instance_id).exists());
+        let fp = fingerprint(2_000_000_000, "original");
+        assert!(!tracker.needs_import_fingerprint("pack.zip", &fp));
+        tracker.request_reimport(&mapping.history_key).unwrap();
+        assert!(tracker.needs_import_fingerprint("pack.zip", &fp));
+        let tracker = Tracker::open_at(dir.path().join("processed.json")).unwrap();
+        assert_eq!(
+            tracker
+                .resolve_source(&id, "pack", &instances)
+                .unwrap()
+                .instance_id,
+            mapping.instance_id
+        );
+        assert!(tracker.needs_import_fingerprint("pack.zip", &fp));
+    }
+
+    #[test]
     fn ambiguous_legacy_stem_is_not_assigned_to_either_source() {
         let root = tempfile::tempdir().unwrap();
         let source_root = root.path().join("drive");
@@ -1518,5 +1720,48 @@ mod tests {
             .mark_processed_with_token("source-a", 2, "token-b")
             .unwrap();
         assert_eq!(reopened.get_history_with_status()[0].status, "ok");
+    }
+
+    #[test]
+    fn manual_check_retries_only_transient_errors_and_never_overrides_cancellation() {
+        let d = tempfile::tempdir().unwrap();
+        let t = Tracker::open_at(d.path().join("processed.json")).unwrap();
+        let fp = fingerprint(1_000_000_000, "stable");
+        t.mark_failed_retryable_at("net", 1, Some(&fp), true, 100)
+            .unwrap();
+        assert_eq!(
+            t.decision_at("net", &fp, false, 105),
+            Decision::RetryLater(25)
+        );
+        assert_eq!(t.decision_at("net", &fp, true, 105), Decision::Import);
+        t.mark_import_failed("broken", 1, &fp, false).unwrap();
+        assert_eq!(t.decision("broken", &fp, true), Decision::ManualRetry);
+        t.mark_cancelled("cancel", &fp).unwrap();
+        assert_eq!(t.decision("cancel", &fp, true), Decision::Cancelled);
+        t.request_reimport("cancel").unwrap();
+        assert_eq!(t.decision("cancel", &fp, false), Decision::Import);
+        t.mark_processed_with_fingerprint("ok", 1, "old", Some(&fp))
+            .unwrap();
+        assert_eq!(
+            t.decision("ok", &fingerprint(5_000_000_000, "stable"), true),
+            Decision::Installed
+        );
+        assert_eq!(
+            t.decision("ok", &fingerprint(1_000_000_000, "different"), false),
+            Decision::Import
+        );
+    }
+
+    #[test]
+    fn retry_during_active_install_is_not_falsely_acknowledged() {
+        let root = tempfile::tempdir().unwrap();
+        let t = Tracker::open_at(root.path().join("processed.json")).unwrap();
+        let lease = t.claim("one").unwrap();
+        assert!(t.request_reimport("one").unwrap_err().contains("이미"));
+        assert!(t.claim("one").is_err());
+        assert!(t.request_reimport("two").is_ok());
+        drop(lease);
+        t.request_reimport("one").unwrap();
+        assert!(t.data.lock().unwrap().retry_requested.contains("one"));
     }
 }

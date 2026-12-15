@@ -1,14 +1,14 @@
+use crate::scan;
 use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot};
 #[cfg(test)]
 use tokio::time::sleep;
 use tokio_util::sync::CancellationToken;
-use walkdir::WalkDir;
 
 use crate::config::AppConfig;
 use crate::job::{self, ErrorCategory, ImportPhase, ImportProgress};
@@ -17,6 +17,8 @@ use crate::tracker::Tracker;
 
 pub enum WatcherCommand {
     CheckNow,
+    Retry,
+    Changed(Vec<std::path::PathBuf>),
     UpdateConfig(AppConfig, oneshot::Sender<Result<WatcherApply, String>>),
     CancelJob(oneshot::Sender<bool>),
 }
@@ -90,6 +92,7 @@ struct FailedAttemptOutcome {
     status: &'static str,
     message: String,
     persistence_failed: bool,
+    retry_after: Option<u64>,
 }
 
 fn record_failed_attempt_with(
@@ -104,6 +107,7 @@ fn record_failed_attempt_with(
             status: "실패",
             message,
             persistence_failed: false,
+            retry_after: None,
         },
         Err(error) => FailedAttemptOutcome {
             phase: ImportPhase::RecoveryRequired,
@@ -111,6 +115,7 @@ fn record_failed_attempt_with(
             status: "실패 이력 저장 실패 — 저장 공간 확인 필요",
             message: error,
             persistence_failed: true,
+            retry_after: None,
         },
     }
 }
@@ -123,9 +128,22 @@ fn record_failed_attempt(
     category: ErrorCategory,
     message: String,
 ) -> FailedAttemptOutcome {
-    record_failed_attempt_with(category, message, || {
-        tracker.mark_failed_retryable(history_key, modified_secs, fingerprint)
-    })
+    let mut outcome = record_failed_attempt_with(category, message, || {
+        tracker.mark_import_failed(
+            history_key,
+            modified_secs,
+            fingerprint,
+            matches!(category, ErrorCategory::Network),
+        )
+    });
+    if !outcome.persistence_failed {
+        if let crate::tracker::Decision::RetryLater(delay) =
+            tracker.decision(history_key, fingerprint, false)
+        {
+            outcome.retry_after = Some(delay);
+        }
+    }
+    outcome
 }
 
 fn launcher_issue_signature(error: &str) -> &str {
@@ -143,18 +161,27 @@ fn launcher_issue_signature(error: &str) -> &str {
 async fn apply_control_command(
     command: WatcherCommand,
     config: &tokio::sync::Mutex<AppConfig>,
-    scan_requested: &mut bool,
+    pending: &mut scan::Pending,
     watch_tx: &std::sync::mpsc::Sender<(std::path::PathBuf, oneshot::Sender<String>)>,
     cancellation: &CancellationToken,
     commit_gate: &AtomicU8,
 ) -> Option<Duration> {
     match command {
         WatcherCommand::CheckNow => {
-            *scan_requested = true;
+            pending.request(true);
+            None
+        }
+        WatcherCommand::Retry => {
+            pending.request(false);
+            None
+        }
+        WatcherCommand::Changed(paths) => {
+            pending.changed(paths);
             None
         }
         WatcherCommand::UpdateConfig(new_config, acknowledgement) => {
-            *scan_requested = true;
+            pending.automatic();
+            pending.full = true;
             let interval = Duration::from_secs(new_config.poll_interval_secs.max(10));
             let revision = new_config.revision;
             let folder = std::path::PathBuf::from(&new_config.drive_sync_folder);
@@ -187,7 +214,7 @@ async fn apply_control_command(
                 };
             if accepted {
                 cancellation.cancel();
-                *scan_requested = false;
+                // A cancel only applies to the active import, never the next check.
             }
             acknowledgement.send(accepted).ok();
             None
@@ -196,7 +223,10 @@ async fn apply_control_command(
 }
 
 /// 파일이름에 태그가 포함되어 있는지 확인 (@everyone, _everyone_ 둘 다 매칭)
-fn matches_tags(file_name: &str, tags: &[String]) -> bool {
+pub fn matches_tags(file_name: &str, tags: &[String]) -> bool {
+    if tags.is_empty() {
+        return file_name.to_lowercase().contains("everyone");
+    }
     let name_lower = file_name.to_lowercase();
     tags.iter().any(|tag| {
         if tag.is_empty() {
@@ -212,12 +242,12 @@ fn matches_tags(file_name: &str, tags: &[String]) -> bool {
     })
 }
 
-async fn cancellable<T>(
+async fn cancellable<T, E: From<String>>(
     cancellation: &CancellationToken,
-    future: impl std::future::Future<Output = Result<T, String>>,
-) -> Result<T, String> {
+    future: impl std::future::Future<Output = Result<T, E>>,
+) -> Result<T, E> {
     tokio::select! {
-        _ = cancellation.cancelled() => Err("사용자가 가져오기를 취소했습니다".to_string()),
+        _ = cancellation.cancelled() => Err("사용자가 가져오기를 취소했습니다".to_string().into()),
         result = future => result,
     }
 }
@@ -226,6 +256,9 @@ fn register_file_watcher(
     base: &Path,
     watch_tx: mpsc::Sender<WatcherCommand>,
 ) -> (Option<RecommendedWatcher>, &'static str) {
+    if base.as_os_str().is_empty() {
+        return (None, "unconfigured");
+    }
     match notify::recommended_watcher(move |res: Result<notify::Event, notify::Error>| {
         if let Ok(event) = res {
             let removed = matches!(event.kind, notify::EventKind::Remove(_));
@@ -240,7 +273,7 @@ fn register_file_watcher(
                     })
             });
             if removed || changed_archive {
-                watch_tx.try_send(WatcherCommand::CheckNow).ok();
+                watch_tx.try_send(WatcherCommand::Changed(event.paths)).ok();
             }
         }
     }) {
@@ -271,11 +304,15 @@ pub fn start(
     app_handle: tauri::AppHandle,
 ) -> mpsc::Sender<WatcherCommand> {
     let (tx, mut rx) = mpsc::channel::<WatcherCommand>(32);
-    let initial_folder = config.drive_sync_folder.clone();
+    let initial_folder = if config.prismlauncher_exe.is_empty() {
+        String::new()
+    } else {
+        config.drive_sync_folder.clone()
+    };
     let config = Arc::new(tokio::sync::Mutex::new(config));
     let issues = Arc::new(std::sync::Mutex::new(IssueNotifications::default()));
 
-    // File system watcher -> sends CheckNow on file events
+    // File system wakeups are coalesced separately from manual checks.
     let fs_tx = tx.clone();
     let (watch_tx, watch_rx) =
         std::sync::mpsc::channel::<(std::path::PathBuf, oneshot::Sender<String>)>();
@@ -305,22 +342,43 @@ pub fn start(
 
     tauri::async_runtime::spawn(async move {
         let mut scan_task = None;
-        let mut scan_requested = true;
+        let mut pending = scan::Pending {
+            requested: true,
+            full: true,
+            ..Default::default()
+        };
+        let mut cache = scan::Cache::default();
         let mut cancellation = CancellationToken::new();
         let mut commit_gate = Arc::new(AtomicU8::new(0));
+        let mut interrupt = Arc::new(AtomicBool::new(false));
+        let mut active_manual = false;
         let mut poll_deadline = tokio::time::Instant::now();
         loop {
-            if scan_requested && scan_task.is_none() {
+            if pending.requested && scan_task.is_none() {
                 cancellation = CancellationToken::new();
                 commit_gate = Arc::new(AtomicU8::new(0));
+                interrupt = Arc::new(AtomicBool::new(false));
+                active_manual = pending.manual;
+                let mut pass = scan::Pass {
+                    plan: std::mem::take(&mut pending),
+                    cache: std::mem::take(&mut cache),
+                    report: scan::Report::default(),
+                    yield_requested: interrupt.clone(),
+                };
                 let worker_cancellation = cancellation.clone();
                 let worker_gate = commit_gate.clone();
-                let snapshot = config.lock().await.clone();
-                let worker_config = snapshot.clone();
+                let worker_config = config.lock().await.clone();
+                let interval = worker_config.poll_interval_secs.max(10);
                 let worker_tracker = tracker.clone();
                 let worker_app = app_handle.clone();
                 let runtime = tokio::runtime::Handle::current();
                 let worker_issues = issues.clone();
+                if active_manual {
+                    use tauri::Manager;
+                    app_handle.state::<job::LatestProgress>().clear_terminal();
+                    scan::checking(&app_handle, "폴더 확인 중", "구독한 모드팩을 찾고 있어요.");
+                    log::info!("수동 검사 시작");
+                }
                 scan_task = Some(tokio::task::spawn_blocking(move || {
                     runtime.block_on(scan_and_import(
                         &worker_config,
@@ -329,32 +387,58 @@ pub fn start(
                         &worker_cancellation,
                         &worker_gate,
                         &worker_issues,
+                        &mut pass,
                     ));
+                    pass.report.cancelled = worker_cancellation.is_cancelled();
+                    (pass.cache, pass.report)
                 }));
-                scan_requested = false;
-                let interval = config.lock().await.poll_interval_secs.max(10);
                 poll_deadline = tokio::time::Instant::now() + Duration::from_secs(interval);
             }
 
             tokio::select! {
                 cmd = rx.recv() => {
-                    match cmd {
-                        Some(command) => {
-                            if let Some(interval) = apply_control_command(command, &config, &mut scan_requested, &watch_tx, &cancellation, &commit_gate).await {
-                                poll_deadline = tokio::time::Instant::now() + interval;
-                            }
-                        }
-                        None => break,
+                    let Some(command) = cmd else {break};
+                    let manual=matches!(&command,WatcherCommand::CheckNow|WatcherCommand::Retry);
+                    let settings=matches!(&command,WatcherCommand::UpdateConfig(..));
+                    if manual && scan_task.is_some() {
+                        scan::checking(&app_handle,"검사 예약됨","현재 작업 후 바로 확인합니다.");
+                    }
+                    // Yield between files or during read-only probing. Never cut an
+                    // installation short to prioritize another check.
+                    if scan_task.is_some() && (settings || (manual && !active_manual)) {
+                        interrupt.store(true, Ordering::Release);
+                        if settings && active_manual { pending.request(false); }
+                    }
+                    if let Some(interval) = apply_control_command(command, &config, &mut pending, &watch_tx, &cancellation, &commit_gate).await {
+                        poll_deadline = tokio::time::Instant::now() + interval;
                     }
                 }
                 result = async { scan_task.as_mut().unwrap().await }, if scan_task.is_some() => {
-                    if let Err(error) = result {
-                        log::error!("Import worker failed: {}", error);
+                    match result {
+                        Ok((updated,report)) => {
+                            cache=updated;
+                            if let Some(due)=report.retry_at {
+                                poll_deadline=poll_deadline.min(due.into());
+                            }
+                            if active_manual && !pending.manual {
+                                let done=report.finish();
+                                log::info!("수동 검사 완료 · {} · {}",done.title,done.description);
+                                scan::publish(&app_handle,done);
+                            }
+                        }
+                        Err(error) => {
+                            log::error!("Import worker failed: {}", error);
+                            if active_manual && !pending.manual {
+                                let mut report=scan::Report::default();
+                                report.error("","검사 작업이 중단됐습니다. 다시 확인해 주세요.");
+                                scan::publish(&app_handle,report.finish());
+                            }
+                        }
                     }
                     scan_task = None;
                 }
                 _ = tokio::time::sleep_until(poll_deadline) => {
-                    scan_requested = true;
+                    pending.automatic();
                     let interval = config.lock().await.poll_interval_secs.max(10);
                     poll_deadline = tokio::time::Instant::now() + Duration::from_secs(interval);
                 }
@@ -365,6 +449,13 @@ pub fn start(
     tx
 }
 
+fn recover_local_install(instances: &Path, tracker: &Tracker) -> Result<usize, String> {
+    let root = instances.parent().ok_or("Prism 데이터 폴더가 없습니다")?;
+    crate::managed_install::recover_journals(root, |key, modified, token| {
+        tracker.is_committed(key, modified, token)
+    })
+}
+
 async fn scan_and_import(
     config: &AppConfig,
     tracker: &Tracker,
@@ -372,34 +463,58 @@ async fn scan_and_import(
     cancellation: &CancellationToken,
     commit_gate: &AtomicU8,
     issues: &std::sync::Mutex<IssueNotifications>,
+    pass: &mut scan::Pass,
 ) {
-    if let Ok(instances) = prismlauncher::prism_instances_dir(
+    // Do not open Prism data until first-run suggestions have been confirmed.
+    if config.drive_sync_folder.is_empty() || config.prismlauncher_exe.is_empty() {
+        pass.report
+            .error("", "공유 폴더와 PrismLauncher 경로를 먼저 저장하세요.");
+        return;
+    }
+    let base = Path::new(&config.drive_sync_folder);
+    // A disconnected Drive must not strand a local backup after a restart.
+    let instances_dir = match prismlauncher::prism_instances_dir(
         &config.prismlauncher_exe,
         &config.prismlauncher_data_dir,
     ) {
-        if let Some(root) = instances.parent() {
-            let root_key = root.to_string_lossy().to_string();
-            match crate::managed_install::recover_journals(root, |key, modified, token| {
-                tracker.is_committed(key, modified, token)
-            }) {
-                Ok(count) if count > 0 => {
-                    issues.lock().unwrap().resolve_recovery(&root_key);
-                    log::warn!("미완료 설치 {}건 복구 후 이번 스캔을 보류합니다", count);
-                    return;
-                }
-                Err(error) => {
-                    log::error!("설치 복구 실패, 가져오기를 중단합니다: {}", error);
-                    if issues.lock().unwrap().recovery_is_new(root_key, &error) {
-                        send_notification(app_handle, "설치 복구 필요", &error);
-                    }
-                    return;
-                }
-                Ok(_) => issues.lock().unwrap().resolve_recovery(&root_key),
+        Ok(dir) => dir,
+        Err(error) => {
+            pass.report.error("", &error);
+            if issues
+                .lock()
+                .unwrap()
+                .recovery_is_new(config.prismlauncher_exe.clone(), &error)
+            {
+                send_notification(app_handle, "PrismLauncher 경로 확인", &error);
             }
+            return;
+        }
+    };
+    if let Some(root) = instances_dir.parent() {
+        let root_key = root.to_string_lossy().to_string();
+        match recover_local_install(&instances_dir, tracker) {
+            Ok(count) if count > 0 => {
+                issues.lock().unwrap().resolve_recovery(&root_key);
+                log::warn!("미완료 설치 {}건 복구 후 이번 검사를 보류합니다", count);
+                pass.report
+                    .wait("", "이전 설치를 복구했습니다. 잠시 후 다시 확인합니다.");
+                pass.report.retry_after(2);
+                return;
+            }
+            Err(error) => {
+                log::error!("설치 복구 실패, 가져오기를 중단합니다: {}", error);
+                pass.report.error("", &error);
+                if issues.lock().unwrap().recovery_is_new(root_key, &error) {
+                    send_notification(app_handle, "설치 복구 필요", &error);
+                }
+                return;
+            }
+            Ok(_) => issues.lock().unwrap().resolve_recovery(&root_key),
         }
     }
-    let base = Path::new(&config.drive_sync_folder);
-    if !base.exists() {
+    if !base.is_dir() {
+        pass.report
+            .error("", "공유 폴더를 찾지 못했습니다. Drive 연결을 확인하세요.");
         log::warn!(
             "Drive 폴더가 존재하지 않습니다: {}",
             config.drive_sync_folder
@@ -407,89 +522,44 @@ async fn scan_and_import(
         issues.lock().unwrap().retain_sources(&HashSet::new());
         return;
     }
-
-    let tags = if config.subscribed_tags.is_empty() {
-        vec!["everyone".to_string()]
-    } else {
-        config.subscribed_tags.clone()
-    };
+    if !Path::new(&config.prismlauncher_exe).is_file() {
+        let error = "PrismLauncher 실행 파일을 찾을 수 없습니다. 설정을 확인하세요.";
+        pass.report.error("", error);
+        if issues
+            .lock()
+            .unwrap()
+            .recovery_is_new(config.prismlauncher_exe.clone(), error)
+        {
+            send_notification(app_handle, "런처 경로 확인", error);
+        }
+        return;
+    }
+    issues
+        .lock()
+        .unwrap()
+        .resolve_recovery(&config.prismlauncher_exe);
     let mut present_sources = HashSet::new();
     let source_context = format!(
         "{}\0{}",
         config.prismlauncher_exe, config.prismlauncher_data_dir
     );
-
-    // 재귀적으로 모든 zip/mrpack 파일 탐색
-    for entry in WalkDir::new(base).into_iter().filter_map(|e| e.ok()) {
-        if cancellation.is_cancelled() {
+    let candidates = pass.collect(base, &config.subscribed_tags, tracker, cancellation);
+    for c in candidates {
+        if pass.interrupted(cancellation) {
             return;
         }
-        let path = entry.path();
-        if !path.is_file() {
-            continue;
-        }
-
-        let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
-        let ext_lower = ext.to_lowercase();
-        if ext_lower != "zip" && ext_lower != "mrpack" {
-            continue;
-        }
-
-        let file_name = path.file_name().unwrap_or_default().to_string_lossy();
-
-        // 파일이름에 구독 태그가 포함되어 있는지 확인
-        if !matches_tags(&file_name, &tags) {
-            continue;
-        }
-
-        // base 경로 기준 상대 경로
-        let relative = path
-            .strip_prefix(base)
-            .unwrap_or(path)
-            .to_string_lossy()
-            .to_string();
-
-        let legacy_stem = path
-            .file_stem()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .to_string();
-        let identity = match crate::source::identify(base, &relative, &legacy_stem) {
-            Ok(identity) => identity,
-            Err(error) => {
-                log::error!("원본 식별 실패 {}: {}", relative, error);
-                continue;
-            }
-        };
+        let relative = &c.relative;
+        let file_name = &c.name;
+        let identity = &c.identity;
         let source_issue_key = format!("{}\0{}", identity.id, source_context);
         present_sources.insert(source_issue_key.clone());
-        let prism_issue_key = format!("{source_issue_key}\0prism");
         let mapping_issue_key = format!("{source_issue_key}\0mapping");
         let preflight_issue_key = format!("{source_issue_key}\0preflight");
-
-        // instances 폴더 찾기 (표준/portable 모두 지원)
-        let instances_dir = match prismlauncher::prism_instances_dir(
-            &config.prismlauncher_exe,
-            &config.prismlauncher_data_dir,
-        ) {
-            Ok(dir) => dir,
-            Err(e) => {
-                log::error!("PrismLauncher instances 폴더를 찾을 수 없습니다: {}", e);
-                if issues
-                    .lock()
-                    .unwrap()
-                    .source_is_new(prism_issue_key.clone(), &e)
-                {
-                    send_notification(app_handle, "가져오기 실패", &e);
-                }
-                continue;
-            }
-        };
-        issues.lock().unwrap().resolve_source(&prism_issue_key);
-        let mapping = match tracker.resolve_source(&identity, &legacy_stem, &instances_dir) {
+        let mapping = match tracker.resolve_source(identity, &c.stem, &instances_dir) {
             Ok(mapping) => mapping,
             Err(error) => {
                 log::error!("원본 매핑 보류 {}: {}", relative, error);
+                pass.report.error(relative, &error);
                 if issues
                     .lock()
                     .unwrap()
@@ -500,20 +570,36 @@ async fn scan_and_import(
                 continue;
             }
         };
-        {
-            let mut state = issues.lock().unwrap();
-            state.resolve_source(&mapping_issue_key);
-        }
-        let probe = match crate::source::probe_fingerprint(path) {
-            Ok(Some(fingerprint)) => fingerprint,
-            Ok(None) => continue,
+        issues.lock().unwrap().resolve_source(&mapping_issue_key);
+        let destination = instances_dir.join(&mapping.instance_id);
+        let mut progress = scan::reading(
+            app_handle,
+            pass.plan.manual,
+            &c,
+            cancellation,
+            pass.yield_requested.clone(),
+        );
+        let probe = match pass.probe(&c, &mut progress) {
+            Ok(Some(fp)) => {
+                if !pass.should_install(tracker, &mapping.history_key, &fp, relative, &destination)
+                {
+                    continue;
+                }
+                Some(fp)
+            }
+            Ok(None) => None,
+            Err(_) if pass.interrupted(cancellation) => return,
             Err(error) => {
                 log::warn!("원본 확인 보류 {}: {}", relative, error);
+                pass.report.wait(relative, &error);
                 continue;
             }
         };
-        if !tracker.needs_import_fingerprint(&mapping.history_key, &probe) {
-            continue;
+        if pass.interrupted(cancellation) {
+            return;
+        }
+        if pass.plan.manual {
+            scan::checking(app_handle, "런처 확인 중", file_name);
         }
         let resume_deferred = issues
             .lock()
@@ -525,9 +611,12 @@ async fn scan_and_import(
         } else {
             prismlauncher::import_preflight(&config.prismlauncher_exe)
         };
-        {
-            let mut state = issues.lock().unwrap();
-            state.observe_content_episode(&source_issue_key, probe.size, &probe.sha256);
+        if let Some(probe) = probe {
+            issues.lock().unwrap().observe_content_episode(
+                &source_issue_key,
+                probe.size,
+                &probe.sha256,
+            );
         }
         match preflight {
             prismlauncher::ImportPreflight::Ready => {
@@ -536,6 +625,7 @@ async fn scan_and_import(
                 state.commit_deferred.remove(&source_issue_key);
             }
             prismlauncher::ImportPreflight::Deferred(error) => {
+                pass.report.wait(relative, &error);
                 let notify = issues.lock().unwrap().source_is_new(
                     preflight_issue_key.clone(),
                     launcher_issue_signature(&error),
@@ -559,20 +649,63 @@ async fn scan_and_import(
                 continue;
             }
         }
-        let snapshot = match crate::source::snapshot_when_stable(path).await {
+        if pass.interrupted(cancellation) {
+            return;
+        }
+        if pass.plan.manual {
+            scan::checking(app_handle, "동기화 확인 중", file_name);
+        }
+        let snapshot = match crate::source::snapshot_when_stable(
+            &c.path,
+            c.metadata,
+            c.observed_at,
+            &mut progress,
+        )
+        .await
+        {
             Ok(Some(snapshot)) => snapshot,
             Ok(None) => {
+                pass.cache.forget(&identity.id);
                 log::info!("파일 동기화 중 (건너뜀): {}", relative);
+                pass.report
+                    .wait(relative, "파일 동기화 중입니다. 잠시 후 다시 확인합니다.");
+                pass.report.retry_after(3);
                 continue;
             }
+            Err(_) if pass.interrupted(cancellation) => return,
             Err(error) => {
-                log::warn!("원본 snapshot 보류 {}: {}", relative, error);
+                log::warn!("원본 복사 보류 {}: {}", relative, error);
+                pass.report.wait(relative, &error);
                 continue;
             }
         };
         let history_key = &mapping.history_key;
-        if !tracker.needs_import_fingerprint(history_key, &snapshot.fingerprint) {
+        pass.cache.remember(&identity.id, &snapshot.fingerprint);
+        if !pass.should_install(
+            tracker,
+            history_key,
+            &snapshot.fingerprint,
+            relative,
+            &destination,
+        ) {
             continue;
+        }
+        if pass.interrupted(cancellation) {
+            return;
+        }
+        let _active = match tracker.claim(history_key) {
+            Ok(guard) => guard,
+            Err(reason) => {
+                pass.report.wait(relative, &reason);
+                continue;
+            }
+        };
+        {
+            let fp = &snapshot.fingerprint;
+            issues
+                .lock()
+                .unwrap()
+                .observe_content_episode(&source_issue_key, fp.size, &fp.sha256);
         }
         let modified_secs = crate::source::observed_seconds(&snapshot.fingerprint);
         let archive_path = &snapshot.archive;
@@ -580,7 +713,7 @@ async fn scan_and_import(
         let display_name = file_name.to_string();
         let job = ImportJob {
             id: job::next_job_id(),
-            source_id: identity.id,
+            source_id: identity.id.clone(),
             file_name: display_name.clone(),
         };
         commit_gate.store(0, Ordering::SeqCst);
@@ -623,7 +756,14 @@ async fn scan_and_import(
                     ErrorCategory::Storage,
                     message,
                 );
-                report_failed_attempt(app_handle, &job, issues, &source_issue_key, outcome);
+                report_failed_attempt(
+                    app_handle,
+                    &job,
+                    issues,
+                    &source_issue_key,
+                    outcome,
+                    &mut pass.report,
+                );
                 continue;
             }
         };
@@ -638,92 +778,82 @@ async fn scan_and_import(
                 ErrorCategory::Storage,
                 message,
             );
-            report_failed_attempt(app_handle, &job, issues, &source_issue_key, outcome);
+            report_failed_attempt(
+                app_handle,
+                &job,
+                issues,
+                &source_issue_key,
+                outcome,
+                &mut pass.report,
+            );
             continue;
         }
 
         // mrpack vs zip (PrismInstance / Vanilla) 분기
+        let mut failure_category = ErrorCategory::InvalidPack;
         let mut import_result = if crate::mrpack::is_mrpack(archive_path) {
             let app_h = app_handle.clone();
             let download_job = &job;
             cancellable(
                 cancellation,
-                crate::mrpack::install_mrpack(
+                crate::mrpack::install_mrpack_cancellable(
                     archive_path,
                     &stage_instances,
                     &instance_name,
+                    cancellation,
+                    Some(&instances_dir),
                     |current, total, fname| {
                         let percent = (current * 100).checked_div(total).unwrap_or(0) as u32;
-                        emit_progress(
+                        emit_file_progress(
                             &app_h,
                             download_job,
                             ImportPhase::Downloading,
                             percent,
-                            &format!("다운로드: {}", fname),
+                            "다운로드 중",
                             None,
+                            Some(fname),
                         );
                     },
                 ),
             )
             .await
+            .map_err(|error| {
+                if error.transient {
+                    failure_category = ErrorCategory::Network;
+                }
+                error.message
+            })
         } else {
-            // zip 형식 판별: PrismInstance vs VanillaDotMinecraft
-            match prismlauncher::detect_zip_type(archive_path) {
-                Ok(prismlauncher::ZipType::VanillaDotMinecraft) => {
-                    log::info!("바닐라 .minecraft zip 감지 → 변환 임포트: {}", relative);
+            emit_progress(
+                app_handle,
+                &job,
+                ImportPhase::Extracting,
+                0,
+                "압축 해제 중",
+                None,
+            );
+            prismlauncher::import_zip(
+                archive_path,
+                &stage_instances,
+                &instance_name,
+                cancellation,
+                |percent| {
                     emit_progress(
                         app_handle,
                         &job,
                         ImportPhase::Extracting,
-                        0,
-                        "변환 중...",
+                        percent,
+                        "압축 해제 중",
                         None,
-                    );
-                    prismlauncher::import_vanilla_zip_as(
-                        archive_path,
-                        &stage_instances,
-                        &instance_name,
-                        |current, total| {
-                            let percent = (current * 100).checked_div(total).unwrap_or(0) as u32;
-                            emit_progress(
-                                app_handle,
-                                &job,
-                                ImportPhase::Extracting,
-                                percent,
-                                "변환 중...",
-                                None,
-                            );
-                        },
                     )
-                }
-                Ok(prismlauncher::ZipType::PrismInstance) => prismlauncher::import_modpack_as(
-                    &stage_instances,
-                    archive_path,
-                    &instance_name,
-                    |current, total| {
-                        let percent = (current * 100).checked_div(total).unwrap_or(0) as u32;
-                        emit_progress(
-                            app_handle,
-                            &job,
-                            ImportPhase::Extracting,
-                            percent,
-                            "가져오는 중...",
-                            None,
-                        );
-                    },
-                ),
-                Ok(prismlauncher::ZipType::Unknown) => {
-                    Err("지원하지 않는 ZIP 형식입니다".to_string())
-                }
-                Err(e) => Err(e),
-            }
+                },
+            )
         };
 
         if cancellation.is_cancelled() {
             import_result = Err("사용자가 가져오기를 취소했습니다".to_string());
         }
 
-        let mut failure_category = ErrorCategory::Unknown;
         if import_result.is_ok() {
             emit_progress(
                 app_handle,
@@ -755,13 +885,16 @@ async fn scan_and_import(
         let mut deferred = false;
         if import_result.is_ok() {
             let staged_instance = stage_instances.join(&instance_name);
-            let destination = instances_dir.join(&instance_name);
-            import_result = crate::managed_install::merge_into_stage(
-                &staged_instance,
-                &destination,
-                &job.source_id,
-            );
-            if import_result.is_ok() {
+            let mut prepared = None;
+            if !cancellation.is_cancelled() {
+                emit_progress(
+                    app_handle,
+                    &job,
+                    ImportPhase::Launcher,
+                    0,
+                    "런처 확인 중",
+                    None,
+                );
                 match prismlauncher::prepare_for_commit(&config.prismlauncher_exe).await {
                     Ok(running) => was_running = running,
                     Err(error) => {
@@ -776,7 +909,7 @@ async fn scan_and_import(
                     }
                 }
             }
-            if import_result.is_ok() {
+            if import_result.is_ok() && !cancellation.is_cancelled() {
                 if let Err(error) = prismlauncher::verify_stopped(&config.prismlauncher_exe) {
                     import_result = Err(error);
                     deferred = true;
@@ -786,6 +919,37 @@ async fn scan_and_import(
                         .commit_deferred
                         .insert(source_issue_key.clone());
                     failure_category = ErrorCategory::Launcher;
+                }
+            }
+            if import_result.is_ok() && !cancellation.is_cancelled() {
+                emit_progress(
+                    app_handle,
+                    &job,
+                    ImportPhase::Preserving,
+                    0,
+                    "월드와 설정 보존 중",
+                    None,
+                );
+                match crate::managed_install::prepare_install(
+                    &staged_instance,
+                    &destination,
+                    &job.source_id,
+                    cancellation,
+                ) {
+                    Ok(merge) => prepared = Some(merge),
+                    Err(error) => import_result = Err(error),
+                }
+                if import_result.is_ok() && !cancellation.is_cancelled() {
+                    if let Err(error) = prismlauncher::verify_stopped(&config.prismlauncher_exe) {
+                        import_result = Err(error);
+                        deferred = true;
+                        failure_category = ErrorCategory::Launcher;
+                        issues
+                            .lock()
+                            .unwrap()
+                            .commit_deferred
+                            .insert(source_issue_key.clone());
+                    }
                 }
             }
             if cancellation.is_cancelled() {
@@ -799,13 +963,18 @@ async fn scan_and_import(
                 import_result = Err("사용자가 가져오기를 취소했습니다".to_string());
             }
             if import_result.is_ok() {
-                match crate::managed_install::commit_stage(
-                    &staged_instance,
-                    &destination,
-                    &job.source_id,
-                    history_key,
-                    modified_secs,
-                ) {
+                emit_progress(
+                    app_handle,
+                    &job,
+                    ImportPhase::Committing,
+                    100,
+                    "설치 확정 중...",
+                    None,
+                );
+                match prepared
+                    .ok_or_else(|| "보존 확인 결과가 없습니다.".to_owned())
+                    .and_then(|merge| merge.commit(history_key, modified_secs))
+                {
                     Ok(committed) => receipt = Some(committed),
                     Err(error) => import_result = Err(error),
                 }
@@ -835,14 +1004,28 @@ async fn scan_and_import(
                     token,
                     Some(&snapshot.fingerprint),
                 ) {
-                    log::error!("이력 저장 실패: {} - {}", relative, error);
+                    // No other install can start on this worker. Reconcile the
+                    // unrecorded replacement before allowing Prism to restart.
+                    let (message, restored) = match recover_local_install(&instances_dir, tracker) {
+                        Ok(count) if count > 0 => (
+                            format!("{error}\n설치 전 상태로 복원했습니다. 저장 공간과 폴더 권한을 확인한 뒤 이력에서 다시 가져오세요."), true
+                        ),
+                        Ok(_) => (format!("{error}\n복구 기록을 찾지 못했습니다. 설치 폴더를 확인하세요."), false),
+                        Err(restore) => (format!("{error}\n복원 실패 · {restore}\n런처를 닫고 저장 공간과 폴더 권한을 확인하세요."),false),
+                    };
+                    pass.report.error(relative, &message);
+                    log::error!("이력 저장 실패: {} - {}", relative, message);
                     emit_progress(
                         app_handle,
                         &job,
-                        ImportPhase::RecoveryRequired,
-                        100,
-                        "설치 이력 저장 실패 — 복구 필요",
-                        Some((ErrorCategory::Storage, &error, true)),
+                        if restored {
+                            ImportPhase::Failed
+                        } else {
+                            ImportPhase::RecoveryRequired
+                        },
+                        0,
+                        "설치 이력 저장 실패",
+                        Some((ErrorCategory::Storage, &message, false)),
                     );
                     let persistence_key = format!("{source_issue_key}\0persistence");
                     if issues
@@ -853,8 +1036,11 @@ async fn scan_and_import(
                         send_notification(
                             app_handle,
                             "이력 저장 실패",
-                            &format!("{}: {}", relative, error),
+                            &format!("{}: {}", relative, message),
                         );
+                    }
+                    if !restored {
+                        return;
                     }
                     if let Err(restart_error) = prismlauncher::restore_after_commit(
                         &config.prismlauncher_exe,
@@ -905,12 +1091,41 @@ async fn scan_and_import(
                     "모드팩 가져오기 완료",
                     &format!("{} 을(를) 가져왔습니다", display_name),
                 );
+                pass.report.installed += 1;
                 log::info!("가져오기 성공: {}", relative);
                 let mut state = issues.lock().unwrap();
                 state.resolve_all_source_issues(&source_issue_key);
                 state.commit_deferred.remove(&source_issue_key);
             }
             Err(err) => {
+                if commit_gate.load(Ordering::SeqCst) == 2 {
+                    // An I/O error can occur between either rename and its
+                    // journal update. Keep the launcher stopped on recovery failure.
+                    if let Err(recovery) = recover_local_install(&instances_dir, tracker) {
+                        let detail = format!("{err}\n복원 실패 · {recovery}");
+                        pass.report.error(relative, &detail);
+                        log::error!("설치 복구 필요: {} - {}", relative, detail);
+                        emit_progress(
+                            app_handle,
+                            &job,
+                            ImportPhase::RecoveryRequired,
+                            0,
+                            "설치 복구 필요",
+                            Some((ErrorCategory::Storage, &detail, false)),
+                        );
+                        if issues.lock().unwrap().recovery_is_new(
+                            instances_dir
+                                .parent()
+                                .unwrap_or(&instances_dir)
+                                .to_string_lossy()
+                                .into_owned(),
+                            &recovery,
+                        ) {
+                            send_notification(app_handle, "설치 복구 필요", &detail);
+                        }
+                        return;
+                    }
+                }
                 if cancellation.is_cancelled() {
                     if was_running {
                         prismlauncher::restore_after_commit(
@@ -946,6 +1161,7 @@ async fn scan_and_import(
                     }
                 }
                 if deferred {
+                    pass.report.wait(relative, &err);
                     emit_progress(
                         app_handle,
                         &job,
@@ -974,13 +1190,22 @@ async fn scan_and_import(
                         failure_category,
                         err.clone(),
                     );
-                    report_failed_attempt(app_handle, &job, issues, &source_issue_key, outcome);
+                    report_failed_attempt(
+                        app_handle,
+                        &job,
+                        issues,
+                        &source_issue_key,
+                        outcome,
+                        &mut pass.report,
+                    );
                 }
                 log::error!("가져오기 실패: {} - {}", relative, err);
             }
         }
     }
-    issues.lock().unwrap().retain_sources(&present_sources);
+    if !pass.interrupted(cancellation) {
+        issues.lock().unwrap().retain_sources(&present_sources);
+    }
 }
 
 struct ImportJob {
@@ -995,14 +1220,25 @@ fn report_failed_attempt(
     issues: &std::sync::Mutex<IssueNotifications>,
     source_issue_key: &str,
     outcome: FailedAttemptOutcome,
+    report: &mut scan::Report,
 ) {
+    let action = if let Some(seconds) = outcome.retry_after {
+        report.retry_after(seconds);
+        format!("약 {seconds}초 후 자동 재시도합니다. 지금 확인으로 바로 시도할 수 있습니다.")
+    } else if outcome.persistence_failed {
+        "저장 공간과 이력 폴더를 확인하세요.".into()
+    } else {
+        "원인을 해결한 뒤 가져오기 이력에서 다시 시도하세요.".into()
+    };
+    let detail = format!("{}\n\n{}", outcome.message, action);
+    report.error(&job.file_name, &detail);
     emit_progress(
         app_handle,
         job,
         outcome.phase,
         0,
         outcome.status,
-        Some((outcome.category, &outcome.message, true)),
+        Some((outcome.category, &detail, outcome.retry_after.is_some())),
     );
     let kind = if outcome.persistence_failed {
         "persistence"
@@ -1032,35 +1268,45 @@ fn emit_progress(
     status: &str,
     error: Option<(ErrorCategory, &str, bool)>,
 ) {
-    use tauri::Emitter;
+    emit_file_progress(app_handle, job, phase, percent, status, error, None);
+}
+
+fn emit_file_progress(
+    app_handle: &tauri::AppHandle,
+    job: &ImportJob,
+    phase: ImportPhase,
+    percent: u32,
+    status: &str,
+    error: Option<(ErrorCategory, &str, bool)>,
+    current_file: Option<&str>,
+) {
+    use tauri::{Emitter, Manager};
     let (error_category, error, retryable) = match error {
         Some((category, message, retryable)) => (Some(category), Some(message), retryable),
         None => (None, None, false),
     };
-    app_handle
-        .emit(
-            "import-progress",
-            ImportProgress {
-                job_id: job.id,
-                source_id: &job.source_id,
-                file_name: &job.file_name,
-                phase,
-                percent,
-                status,
-                terminal: matches!(
-                    phase,
-                    ImportPhase::Completed
-                        | ImportPhase::Failed
-                        | ImportPhase::Deferred
-                        | ImportPhase::RecoveryRequired
-                        | ImportPhase::Cancelled
-                ),
-                error_category,
-                error,
-                retryable,
-            },
-        )
-        .ok();
+    let event = ImportProgress {
+        job_id: job.id,
+        source_id: &job.source_id,
+        file_name: &job.file_name,
+        current_file,
+        phase,
+        percent,
+        status,
+        terminal: matches!(
+            phase,
+            ImportPhase::Completed
+                | ImportPhase::Failed
+                | ImportPhase::Deferred
+                | ImportPhase::RecoveryRequired
+                | ImportPhase::Cancelled
+        ),
+        error_category,
+        error,
+        retryable,
+    };
+    app_handle.state::<job::LatestProgress>().record(&event);
+    app_handle.emit("import-progress", event).ok();
 }
 
 fn send_notification(app_handle: &tauri::AppHandle, title: &str, body: &str) {
@@ -1081,6 +1327,26 @@ mod tests {
     use std::fs;
     use std::io::Write;
     use zip::{write::SimpleFileOptions, ZipWriter};
+
+    #[test]
+    fn local_install_rolls_back_when_recording_fails_without_the_drive() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("data");
+        let instances = root.join("instances");
+        let target = instances.join("sample");
+        let stage = root.join(".auto-tong-stage-sample/instances/sample");
+        std::fs::create_dir_all(&stage).unwrap();
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::write(target.join("level.dat"), "old").unwrap();
+        std::fs::write(stage.join("level.dat"), "new").unwrap();
+        let tracker = Tracker::open_at(tmp.path().join("tracker.json")).unwrap();
+        let receipt =
+            crate::managed_install::commit_stage(&stage, &target, "id", "zip", 5).unwrap();
+        assert!(!tracker.is_committed("zip", 5, receipt.token()));
+        assert_eq!(recover_local_install(&instances, &tracker).unwrap(), 1);
+        assert_eq!(std::fs::read(target.join("level.dat")).unwrap(), b"old");
+        assert_eq!(recover_local_install(&instances, &tracker).unwrap(), 0);
+    }
 
     #[test]
     fn issue_notifications_deduplicate_until_resolved_and_prune_deleted_sources() {
@@ -1177,6 +1443,12 @@ mod tests {
     }
 
     #[test]
+    fn no_subscriptions_use_the_same_everyone_fallback_as_the_settings_form() {
+        assert!(matches_tags("Tong-@everyone.zip", &[]));
+        assert!(!matches_tags("Tong-@daily.mrpack", &[]));
+    }
+
+    #[test]
     fn blank_tags_never_match_files() {
         for tag in ["@", "@@", "  "] {
             assert!(!matches_tags("ordinary.zip", &[tag.to_string()]));
@@ -1210,7 +1482,7 @@ mod tests {
             .await
             .unwrap();
         tx.send(WatcherCommand::CheckNow).await.unwrap();
-        let mut scan_requested = false;
+        let mut scan_requested = scan::Pending::default();
         let cancellation = CancellationToken::new();
         let commit_gate = AtomicU8::new(0);
         for _ in 0..3 {
@@ -1225,7 +1497,7 @@ mod tests {
             .await;
         }
         assert_eq!(ack_rx.await.unwrap().unwrap().watch_mode, "event");
-        assert!(scan_requested);
+        assert!(scan_requested.requested && scan_requested.manual);
         assert_eq!(config.lock().await.drive_sync_folder, "changed-folder");
         assert!(!worker.is_finished());
         worker.abort();
@@ -1239,6 +1511,9 @@ mod tests {
         fs::create_dir_all(&a).unwrap();
         fs::create_dir_all(&b).unwrap();
         let (tx, mut rx) = mpsc::channel(8);
+        let (none, mode) = register_file_watcher(Path::new(""), tx.clone());
+        assert!(none.is_none());
+        assert_eq!(mode, "unconfigured");
         let (first, mode) = register_file_watcher(&a, tx.clone());
         assert_eq!(mode, "event");
         drop(first);
@@ -1264,7 +1539,7 @@ mod tests {
                 ack.send("polling".to_string()).ok();
             }
         });
-        let mut requested = false;
+        let mut requested = scan::Pending::default();
         let cancellation = CancellationToken::new();
         let commit_gate = AtomicU8::new(0);
         for revision in 1..=3 {
@@ -1311,7 +1586,10 @@ mod tests {
         .await;
         assert!(cancel_done.await.unwrap());
         assert!(cancellation.is_cancelled());
-        assert!(!requested);
+        assert!(
+            requested.requested,
+            "cancel must keep the next settings scan"
+        );
         let next = CancellationToken::new();
         commit_gate.store(2, Ordering::SeqCst);
         let (cancel_ack, cancel_done) = oneshot::channel();
@@ -1482,16 +1760,11 @@ mod tests {
                     _ => unreachable!(),
                 }
                 let staged_instance = stage_instances.join("pack");
-                crate::managed_install::merge_into_stage(&staged_instance, &target, format)
-                    .unwrap();
-                let receipt = crate::managed_install::commit_stage(
-                    &staged_instance,
-                    &target,
-                    format,
-                    "pack.zip",
-                    attempt,
-                )
-                .unwrap();
+                let receipt =
+                    crate::managed_install::merge_into_stage(&staged_instance, &target, format)
+                        .unwrap()
+                        .commit("pack.zip", attempt)
+                        .unwrap();
                 receipt.finish().unwrap();
                 if attempt == 1 {
                     fs::create_dir_all(target.join("saves/world")).unwrap();
@@ -1553,9 +1826,9 @@ mod tests {
                 continue;
             }
             let result = match format {
-                "mrpack" => {
-                    crate::mrpack::install_mrpack(&source, &stage, "pack", |_, _, _| {}).await
-                }
+                "mrpack" => crate::mrpack::install_mrpack(&source, &stage, "pack", |_, _, _| {})
+                    .await
+                    .map_err(|e| e.message),
                 "prism" => prismlauncher::import_modpack_as(&stage, &source, "pack", |_, _| {}),
                 "vanilla" => {
                     prismlauncher::import_vanilla_zip_as(&source, &stage, "pack", |_, _| {})
@@ -1629,5 +1902,25 @@ mod tests {
         assert!(started.elapsed() < Duration::from_millis(500));
         assert!(!stage_path.exists(), "취소 후 준비 폴더가 남았습니다");
         server.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn cancelling_current_import_keeps_a_queued_manual_check() {
+        let config = tokio::sync::Mutex::new(AppConfig::default());
+        let (watch_tx, _watch_rx) = std::sync::mpsc::channel();
+        let mut pending = scan::Pending::default();
+        let cancel = CancellationToken::new();
+        let gate = AtomicU8::new(0);
+        let (ack, rx) = oneshot::channel();
+        for cmd in [
+            WatcherCommand::CheckNow,
+            WatcherCommand::Changed(Vec::new()),
+            WatcherCommand::Retry,
+            WatcherCommand::CancelJob(ack),
+        ] {
+            apply_control_command(cmd, &config, &mut pending, &watch_tx, &cancel, &gate).await;
+        }
+        assert!(rx.await.unwrap() && cancel.is_cancelled());
+        assert!(pending.requested && pending.manual && pending.check_failures);
     }
 }

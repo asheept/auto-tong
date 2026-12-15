@@ -1,5 +1,6 @@
 mod config;
 mod confined_output;
+mod discovery;
 mod import_path;
 mod java;
 mod java_download;
@@ -9,6 +10,7 @@ mod launcher_meta;
 mod managed_install;
 mod mrpack;
 mod prismlauncher;
+mod scan;
 mod source;
 mod tracker;
 mod tray;
@@ -80,6 +82,7 @@ fn show_update_error_window(
     .title("업데이트 실패 안내")
     .inner_size(420.0, 340.0)
     .resizable(false)
+    .transparent(true)
     .center()
     .build()
     .ok();
@@ -103,6 +106,17 @@ async fn save_config(
     static SAVE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     let _guard = SAVE_LOCK.lock().await;
     new_config.validate()?;
+    if !(10..=3600).contains(&new_config.poll_interval_secs) {
+        return Err("확인 주기는 10~3600초로 지정하세요.".into());
+    }
+    discovery::check_paths(
+        new_config.drive_sync_folder.clone(),
+        new_config.prismlauncher_exe.clone(),
+        new_config.prismlauncher_data_dir.clone(),
+        false,
+    )
+    .await?
+    .validate()?;
     new_config.revision = config::load()
         .revision
         .checked_add(1)
@@ -200,7 +214,16 @@ fn get_import_history(app_handle: tauri::AppHandle) -> Vec<tracker::HistoryItem>
 }
 
 #[tauri::command]
-async fn reimport(app_handle: tauri::AppHandle, relative_path: String) -> Result<String, String> {
+fn get_import_progress(latest: tauri::State<'_, job::LatestProgress>) -> Option<serde_json::Value> {
+    latest.get()
+}
+
+#[tauri::command]
+async fn reimport(
+    app_handle: tauri::AppHandle,
+    relative_path: String,
+    source_root: Option<String>,
+) -> Result<String, String> {
     import_path::safe_relative(&relative_path)?;
 
     let cfg = config::load();
@@ -219,6 +242,20 @@ async fn reimport(app_handle: tauri::AppHandle, relative_path: String) -> Result
             .ok_or("원본 파일 이름 없음")?
             .to_string_lossy();
         let identity = source::identify(base, &relative_path, &stem)?;
+        if source_root
+            .as_deref()
+            .is_some_and(|root| root != identity.root)
+        {
+            return Err(
+                "다른 감시 폴더의 이력입니다. 기존 공유 폴더를 선택한 뒤 다시 시도하세요.".into(),
+            );
+        }
+        if !watcher::matches_tags(
+            &full_path.file_name().unwrap_or_default().to_string_lossy(),
+            &cfg.subscribed_tags,
+        ) {
+            return Err("현재 구독하지 않는 태그입니다. 구독 태그를 확인해 주세요.".into());
+        }
         let instances = prismlauncher::prism_instances_dir(
             &cfg.prismlauncher_exe,
             &cfg.prismlauncher_data_dir,
@@ -227,14 +264,13 @@ async fn reimport(app_handle: tauri::AppHandle, relative_path: String) -> Result
         tracker.request_reimport(&mapping.history_key)?;
     }
 
-    // watcher에 CheckNow 전송하여 재스캔
-    if let Some(tx) = app_handle.try_state::<WatcherTx>() {
-        tx.0.send(watcher::WatcherCommand::CheckNow)
-            .await
-            .map_err(|e| e.to_string())?;
-    }
-
-    Ok(format!("{} 재다운로드를 시작합니다", relative_path))
+    let tx = app_handle
+        .try_state::<WatcherTx>()
+        .ok_or("감시기가 실행 중이 아닙니다.")?;
+    tx.0.send(watcher::WatcherCommand::Retry)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(format!("{} 다시 가져오기를 예약했습니다.", relative_path))
 }
 
 #[tauri::command]
@@ -369,10 +405,7 @@ pub fn run() {
                 .body("이미 실행 중입니다")
                 .show()
                 .ok();
-            // 기존 설정 창이 있으면 포커스
-            if let Some(win) = app.get_webview_window("settings") {
-                win.set_focus().ok();
-            }
+            tray::open_settings_window(app);
         }))
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_dialog::init())
@@ -391,6 +424,8 @@ pub fn run() {
 
             // Store tracker in app state
             app.manage(tracker.clone());
+            app.manage(job::LatestProgress::default());
+            app.manage(scan::LatestScan::default());
 
             // Start watcher
             let watcher_tx = watcher::start(config.clone(), tracker, app.app_handle().clone());
@@ -401,22 +436,8 @@ pub fn run() {
             // Create system tray
             tray::create_tray(app, watcher_tx).map_err(|e| format!("트레이 생성 실패: {}", e))?;
 
-            // If drive_sync_folder is empty (first run), open settings
-            if config.drive_sync_folder.is_empty() {
-                if let Some(handle) = app.get_webview_window("settings") {
-                    handle.set_focus().ok();
-                } else {
-                    tauri::WebviewWindowBuilder::new(
-                        app,
-                        "settings",
-                        tauri::WebviewUrl::App("index.html".into()),
-                    )
-                    .title("Auto-Tong 설정")
-                    .inner_size(480.0, 520.0)
-                    .resizable(false)
-                    .center()
-                    .build()?;
-                }
+            if config.drive_sync_folder.is_empty() || config.prismlauncher_exe.is_empty() {
+                tray::show_settings(app.handle())?;
             }
 
             // 백그라운드 업데이트 체크
@@ -431,6 +452,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             get_config,
+            discovery::detect_paths,
             save_config,
             check_now,
             cancel_import,
@@ -439,6 +461,8 @@ pub fn run() {
             get_version,
             get_push_path,
             get_import_history,
+            get_import_progress,
+            scan::get_scan_status,
             reimport,
         ])
         .on_window_event(|window, event| {
