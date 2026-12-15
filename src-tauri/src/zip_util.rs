@@ -11,6 +11,30 @@
 //! 2. CP949(EUC-KR)로 디코딩 시도
 //! 3. 실패 시 `zip` crate 기본 해석(fallback) 사용
 
+use crate::job::check_cancelled;
+use tokio_util::sync::CancellationToken;
+
+/// Check for cancellation between chunks even for a single large ZIP entry.
+pub(crate) fn copy_entry(
+    input: &mut impl std::io::Read,
+    output: &mut impl std::io::Write,
+    cancel: &CancellationToken,
+) -> Result<(), String> {
+    let mut buffer = [0u8; 64 * 1024];
+    loop {
+        check_cancelled(cancel)?;
+        let count = match input.read(&mut buffer) {
+            Ok(0) => return Ok(()),
+            Ok(n) => n,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(format!("압축 파일 읽기 실패: {err}")),
+        };
+        output
+            .write_all(&buffer[..count])
+            .map_err(|err| format!("파일 쓰기 실패: {err}"))?;
+    }
+}
+
 #[derive(Clone, Copy)]
 pub struct ZipLimits {
     pub entries: usize,
@@ -25,9 +49,18 @@ pub const DEFAULT_ZIP_LIMITS: ZipLimits = ZipLimits {
 };
 
 /// 대상 폴더를 만들기 전에 ZIP의 선언된 해제 크기를 검사한다.
+#[cfg(target_os = "windows")]
 pub fn check_archive_limits(
     archive: &mut zip::ZipArchive<std::fs::File>,
     limits: ZipLimits,
+) -> Result<(), String> {
+    check_limits_with_cancel(archive, limits, &CancellationToken::new())
+}
+
+pub(crate) fn check_limits_with_cancel(
+    archive: &mut zip::ZipArchive<std::fs::File>,
+    limits: ZipLimits,
+    cancel: &CancellationToken,
 ) -> Result<(), String> {
     if archive.len() > limits.entries {
         return Err(format!(
@@ -38,6 +71,7 @@ pub fn check_archive_limits(
     }
     let mut total = 0u64;
     for i in 0..archive.len() {
+        check_cancelled(cancel)?;
         let entry = archive
             .by_index(i)
             .map_err(|e| format!("ZIP 엔트리 읽기 실패: {e}"))?;
@@ -115,5 +149,35 @@ mod tests {
     #[test]
     fn backslash_normalized_to_forward_slash() {
         assert_eq!(decode_zip_name(b"a\\b\\c.txt", "a\\b\\c.txt"), "a/b/c.txt");
+    }
+}
+
+#[cfg(test)]
+mod cancellation_tests {
+    use super::*;
+    #[test]
+    fn stops_inside_a_large_entry_without_writing_another_chunk() {
+        #[derive(Default)]
+        struct CancelAfterWrite {
+            cancel: CancellationToken,
+            written: usize,
+        }
+        impl std::io::Write for CancelAfterWrite {
+            fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+                self.written += data.len();
+                self.cancel.cancel();
+                Ok(data.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut output = CancelAfterWrite::default();
+        let cancel = output.cancel.clone();
+        let mut input = std::io::repeat(7);
+        assert!(copy_entry(&mut input, &mut output, &cancel)
+            .unwrap_err()
+            .contains("취소"));
+        assert_eq!(output.written, 64 * 1024);
     }
 }

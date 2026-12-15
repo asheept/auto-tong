@@ -96,11 +96,22 @@ impl ConfinedOutput {
             .map_err(|error| format!("출력 파일 생성 실패 {raw}: {error}"))
     }
 
+    /// Read-only lookup. An absent parent in an existing installation must
+    /// never be created as a side effect of looking for a reusable file.
     pub fn open_file(&self, raw: &str) -> Result<Option<File>, String> {
-        let (parent, name) = self.parent(raw)?;
-        match parent.symlink_metadata(&name) {
+        let relative = safe_relative(raw)?;
+        let name = relative.file_name().ok_or("입력 파일 이름 없음")?;
+        let mut parent = self.root.try_clone().map_err(|error| error.to_string())?;
+        for part in relative.parent().unwrap_or(Path::new("")).components() {
+            match parent.open_dir_nofollow(part.as_os_str()) {
+                Ok(dir) => parent = dir,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+                Err(error) => return Err(format!("파일 경로 확인 실패 {raw}: {error}")),
+            }
+        }
+        match parent.symlink_metadata(name) {
             Ok(metadata) if metadata.file_type().is_file() => parent
-                .open(&name)
+                .open(name)
                 .map(Some)
                 .map_err(|error| error.to_string()),
             Ok(_) => Err(format!("링크 또는 특수 출력 경로: {raw}")),
@@ -135,6 +146,17 @@ impl ConfinedOutput {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_reuse_candidate_does_not_create_a_folder() {
+        let root = tempfile::tempdir().unwrap();
+        let output = ConfinedOutput::open(root.path()).unwrap();
+        assert!(output
+            .open_file("pack/.minecraft/mods/missing.jar")
+            .unwrap()
+            .is_none());
+        assert!(!root.path().join("pack").exists());
+    }
 
     #[test]
     fn rejects_parent_link_after_directory_was_checked() {

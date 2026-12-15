@@ -10,6 +10,9 @@ pub enum ImportPhase {
     Downloading,
     Extracting,
     Java,
+    Launcher,
+    Preserving,
+    Committing,
     Recording,
     Deferred,
     RecoveryRequired,
@@ -24,7 +27,8 @@ pub enum ErrorCategory {
     Storage,
     Launcher,
     Java,
-    Unknown,
+    Network,
+    InvalidPack,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -32,6 +36,8 @@ pub struct ImportProgress<'a> {
     pub job_id: u64,
     pub source_id: &'a str,
     pub file_name: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub current_file: Option<&'a str>,
     pub phase: ImportPhase,
     pub percent: u32,
     pub status: &'a str,
@@ -39,6 +45,42 @@ pub struct ImportProgress<'a> {
     pub error_category: Option<ErrorCategory>,
     pub error: Option<&'a str>,
     pub retryable: bool,
+}
+
+#[derive(Default)]
+pub struct LatestProgress(std::sync::Mutex<Option<serde_json::Value>>);
+
+impl LatestProgress {
+    pub fn record(&self, event: &ImportProgress<'_>) {
+        let latest = if event.terminal && event.error.is_none() {
+            None
+        } else {
+            serde_json::to_value(event).ok()
+        };
+        *self.0.lock().unwrap_or_else(|err| err.into_inner()) = latest;
+    }
+
+    pub fn clear_terminal(&self) {
+        let mut latest = self.0.lock().unwrap_or_else(|err| err.into_inner());
+        if latest
+            .as_ref()
+            .is_some_and(|value| value["terminal"] == true)
+        {
+            *latest = None;
+        }
+    }
+
+    pub fn get(&self) -> Option<serde_json::Value> {
+        self.0.lock().unwrap_or_else(|err| err.into_inner()).clone()
+    }
+}
+
+pub(crate) fn check_cancelled(cancel: &tokio_util::sync::CancellationToken) -> Result<(), String> {
+    if cancel.is_cancelled() {
+        Err("사용자가 가져오기를 취소했습니다".into())
+    } else {
+        Ok(())
+    }
 }
 
 pub fn next_job_id() -> u64 {
@@ -55,6 +97,7 @@ mod tests {
             job_id: 7,
             source_id: "C:/packs|nested/pack.zip",
             file_name: "pack.zip",
+            current_file: None,
             phase: ImportPhase::Completed,
             percent: 100,
             status: "완료",
@@ -65,6 +108,25 @@ mod tests {
         };
         let expected: serde_json::Value =
             serde_json::from_str(include_str!("../../src/fixtures/import-progress.json")).unwrap();
-        assert_eq!(serde_json::to_value(event).unwrap(), expected);
+        assert_eq!(serde_json::to_value(&event).unwrap(), expected);
+        let latest = LatestProgress::default();
+        latest.record(&ImportProgress {
+            phase: ImportPhase::Downloading,
+            current_file: Some("모드.jar"),
+            terminal: false,
+            ..event.clone()
+        });
+        latest.clear_terminal();
+        assert_eq!(latest.get().unwrap()["phase"], "downloading");
+        assert_eq!(latest.get().unwrap()["current_file"], "모드.jar");
+        latest.record(&event);
+        assert!(latest.get().is_none());
+        latest.record(&ImportProgress {
+            error: Some("offline"),
+            ..event
+        });
+        assert_eq!(latest.get().unwrap()["error"], "offline");
+        latest.clear_terminal();
+        assert!(latest.get().is_none());
     }
 }

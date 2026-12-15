@@ -4,7 +4,11 @@ use std::path::Path;
 use std::process::Command;
 
 use crate::import_path::safe_join;
-use crate::zip_util::{check_archive_limits, decode_zip_name, ZipLimits, DEFAULT_ZIP_LIMITS};
+use crate::job::check_cancelled;
+use crate::zip_util::{
+    check_limits_with_cancel, copy_entry, decode_zip_name, ZipLimits, DEFAULT_ZIP_LIMITS,
+};
+use tokio_util::sync::CancellationToken;
 
 #[cfg(target_os = "windows")]
 use std::os::windows::process::CommandExt;
@@ -20,87 +24,150 @@ fn silent_command(cmd: &mut Command) -> &mut Command {
 }
 
 /// zip 형식 판별 결과
-pub enum ZipType {
+enum ZipType {
     /// PrismLauncher 인스턴스 (instance.cfg / mmc-pack.json 포함)
-    PrismInstance,
+    PrismInstance(Option<String>),
     /// 바닐라 런처 .minecraft 폴더를 압축한 zip
-    VanillaDotMinecraft,
-    /// 알 수 없는 형식 (mods만 묶은 zip 등) — PrismInstance로 취급
+    VanillaDotMinecraft(Option<String>),
+    /// 알 수 없는 형식 (mods만 묶은 zip 등)
     Unknown,
 }
 
-/// zip 파일의 형식을 판별
-pub fn detect_zip_type(zip_path: &Path) -> Result<ZipType, String> {
-    let file = fs::File::open(zip_path).map_err(|e| format!("zip 파일 열기 실패: {}", e))?;
-    let mut archive = zip::ZipArchive::new(file).map_err(|e| format!("zip 읽기 실패: {}", e))?;
-    check_archive_limits(&mut archive, DEFAULT_ZIP_LIMITS)?;
+fn open_checked_zip(
+    zip_path: &Path,
+    limits: ZipLimits,
+    cancel: &CancellationToken,
+) -> Result<zip::ZipArchive<fs::File>, String> {
+    check_cancelled(cancel)?;
+    let file = fs::File::open(zip_path).map_err(|e| format!("zip 파일 열기 실패: {e}"))?;
+    let mut archive = zip::ZipArchive::new(file).map_err(|e| format!("zip 읽기 실패: {e}"))?;
+    check_limits_with_cancel(&mut archive, limits, cancel)?;
+    Ok(archive)
+}
 
-    let mut has_instance_cfg = false;
-    let mut has_mmc_pack = false;
-    let mut has_vanilla_marker = false;
-    let mut has_versions_dir = false;
+/// Use the same opened archive for limits, format detection and extraction.
+pub(crate) fn import_zip(
+    zip_path: &Path,
+    instances_dir: &Path,
+    instance_name: &str,
+    cancel: &CancellationToken,
+    on_percent: impl FnMut(u32),
+) -> Result<(), String> {
+    let mut archive = open_checked_zip(zip_path, DEFAULT_ZIP_LIMITS, cancel)?;
+    let progress = distinct_percent(on_percent);
+    match detect_zip_type(&mut archive, cancel)? {
+        ZipType::PrismInstance(prefix) => extract_prism(
+            archive,
+            instances_dir,
+            instance_name,
+            prefix,
+            cancel,
+            progress,
+        ),
+        ZipType::VanillaDotMinecraft(prefix) => extract_vanilla(
+            archive,
+            instances_dir,
+            instance_name,
+            prefix,
+            cancel,
+            progress,
+        ),
+        ZipType::Unknown => Err("지원하지 않는 ZIP 형식입니다".into()),
+    }
+}
 
-    const VANILLA_MARKERS: &[&str] = &[
-        "launcher_profiles.json",
-        "launcher_settings.json",
-        "launcher_accounts.json",
-    ];
+fn distinct_percent(mut publish: impl FnMut(u32)) -> impl FnMut(usize, usize) {
+    let mut last = 0;
+    move |current, total| {
+        let value = current
+            .saturating_mul(100)
+            .checked_div(total)
+            .unwrap_or(0)
+            .min(100) as u32;
+        if value > last {
+            publish(value);
+            last = value;
+        }
+    }
+}
 
-    for i in 0..archive.len() {
-        let entry = match archive.by_index(i) {
-            Ok(e) => e,
-            Err(_) => continue,
-        };
+fn detect_zip_type(
+    archive: &mut zip::ZipArchive<fs::File>,
+    cancel: &CancellationToken,
+) -> Result<ZipType, String> {
+    use std::collections::{BTreeMap, BTreeSet};
+    let mut prism_cfg = BTreeSet::new();
+    let mut prism_metadata = BTreeMap::new();
+    let mut launcher_roots = BTreeSet::new();
+    let mut version_roots = BTreeSet::new();
+    for index in 0..archive.len() {
+        check_cancelled(cancel)?;
+        let entry = archive
+            .by_index(index)
+            .map_err(|e| format!("ZIP 항목 읽기 실패: {e}"))?;
         let name = decode_zip_name(entry.name_raw(), entry.name());
-
-        if name == "instance.cfg" || name.ends_with("/instance.cfg") {
-            has_instance_cfg = true;
-        }
-        if name == "mmc-pack.json" || name.ends_with("/mmc-pack.json") {
-            has_mmc_pack = true;
-        }
-        for &marker in VANILLA_MARKERS {
-            // 최상위 또는 1단계 래핑 (.minecraft/launcher_profiles.json 등)
-            if name == marker || name.ends_with(&format!("/{}", marker)) {
-                has_vanilla_marker = true;
+        let (prefix, leaf) = name.split_at(name.rfind('/').map_or(0, |pos| pos + 1));
+        match leaf {
+            "instance.cfg" => {
+                prism_cfg.insert(prefix.to_owned());
             }
+            "mmc-pack.json" => {
+                prism_metadata.insert(prefix.to_owned(), index);
+            }
+            "launcher_profiles.json" | "launcher_settings.json" | "launcher_accounts.json" => {
+                launcher_roots.insert(prefix.to_owned());
+            }
+            _ => {}
         }
-        if name.starts_with("versions/") || name.contains("/versions/") {
-            has_versions_dir = true;
+        if name.starts_with("versions/") {
+            version_roots.insert(String::new());
+        } else if let Some(at) = name.rfind("/versions/") {
+            version_roots.insert(name[..=at].to_owned());
         }
     }
-
-    if has_instance_cfg && has_mmc_pack {
-        let mut valid_minecraft = false;
-        for i in 0..archive.len() {
-            let mut entry = archive
-                .by_index(i)
-                .map_err(|e| format!("ZIP 엔트리 읽기 실패: {e}"))?;
-            let name = decode_zip_name(entry.name_raw(), entry.name());
-            if name == "mmc-pack.json" || name.ends_with("/mmc-pack.json") {
-                let mut content = String::new();
-                io::Read::read_to_string(&mut entry, &mut content)
-                    .map_err(|e| format!("mmc-pack.json 읽기 실패: {e}"))?;
-                let metadata: serde_json::Value = serde_json::from_str(&content)
-                    .map_err(|e| format!("mmc-pack.json 형식 오류: {e}"))?;
-                valid_minecraft = metadata["components"].as_array().is_some_and(|components| {
-                    components.iter().any(|component| {
-                        component["uid"] == "net.minecraft"
-                            && component["version"].as_str().is_some_and(|v| !v.is_empty())
-                    })
-                });
-                break;
-            }
+    let mut pairs = prism_metadata
+        .iter()
+        .filter(|(dir, _)| prism_cfg.contains(*dir));
+    if let Some((prefix, &index)) = pairs.next() {
+        if pairs.next().is_some() {
+            return Err("ZIP에 Prism 인스턴스가 여러 개 있습니다. 하나씩 압축해 주세요.".into());
         }
-        if !valid_minecraft {
-            return Err("ZIP에 유효한 Minecraft 실행 메타데이터가 없습니다".to_string());
+        let entry = archive
+            .by_index(index)
+            .map_err(|e| format!("mmc-pack.json 읽기 실패: {e}"))?;
+        let metadata: serde_json::Value = serde_json::from_reader(io::BufReader::new(entry))
+            .map_err(|e| format!("mmc-pack.json 형식 오류: {e}"))?;
+        let valid = metadata["components"].as_array().is_some_and(|components| {
+            components.iter().any(|component| {
+                component["uid"] == "net.minecraft"
+                    && component["version"]
+                        .as_str()
+                        .is_some_and(|v| !v.trim().is_empty())
+            })
+        });
+        if !valid {
+            return Err("ZIP에 유효한 Minecraft 실행 메타데이터가 없습니다".into());
         }
-        Ok(ZipType::PrismInstance)
-    } else if has_vanilla_marker && has_versions_dir {
-        Ok(ZipType::VanillaDotMinecraft)
-    } else {
-        Ok(ZipType::Unknown)
+        return Ok(ZipType::PrismInstance(
+            (!prefix.is_empty()).then(|| prefix.clone()),
+        ));
     }
+    if !prism_cfg.is_empty() && !prism_metadata.is_empty() {
+        return Err("instance.cfg와 mmc-pack.json을 같은 인스턴스 폴더에 넣어 주세요.".into());
+    }
+    let mut roots = launcher_roots.intersection(&version_roots);
+    if let Some(prefix) = roots.next() {
+        if roots.next().is_some() {
+            return Err(
+                "ZIP에 게임 폴더가 여러 개 있습니다. 하나의 .minecraft 폴더만 압축해 주세요."
+                    .into(),
+            );
+        }
+        return Ok(ZipType::VanillaDotMinecraft(
+            (!prefix.is_empty()).then(|| prefix.clone()),
+        ));
+    }
+    Ok(ZipType::Unknown)
 }
 
 #[cfg(test)]
@@ -115,6 +182,7 @@ where
     extract_zip(zip_path, instances_dir, on_progress)
 }
 
+#[cfg(test)]
 pub fn import_modpack_as<F>(
     instances_dir: &Path,
     zip_path: &Path,
@@ -133,7 +201,6 @@ where
     )
 }
 
-/// 바닐라 .minecraft zip을 PrismLauncher 인스턴스로 변환하여 가져오기
 #[cfg(test)]
 pub fn import_vanilla_zip<F>(
     zip_path: &Path,
@@ -147,6 +214,7 @@ where
     import_vanilla_zip_as(zip_path, instances_dir, &instance_name, on_progress)
 }
 
+#[cfg(test)]
 pub fn import_vanilla_zip_as<F>(
     zip_path: &Path,
     instances_dir: &Path,
@@ -156,20 +224,37 @@ pub fn import_vanilla_zip_as<F>(
 where
     F: Fn(usize, usize),
 {
+    let cancel = CancellationToken::new();
+    let mut archive = open_checked_zip(zip_path, DEFAULT_ZIP_LIMITS, &cancel)?;
+    let ZipType::VanillaDotMinecraft(prefix) = detect_zip_type(&mut archive, &cancel)? else {
+        return Err("바닐라 게임 폴더를 찾을 수 없습니다.".into());
+    };
+    extract_vanilla(
+        archive,
+        instances_dir,
+        instance_name,
+        prefix,
+        &cancel,
+        on_progress,
+    )
+}
+
+fn extract_vanilla(
+    mut archive: zip::ZipArchive<fs::File>,
+    instances_dir: &Path,
+    instance_name: &str,
+    root_prefix: Option<String>,
+    cancel: &CancellationToken,
+    mut on_progress: impl FnMut(usize, usize),
+) -> Result<(), String> {
     if instance_name.is_empty() {
         return Err("파일이름에서 인스턴스 이름을 추출할 수 없습니다".to_string());
     }
 
-    let file = fs::File::open(zip_path).map_err(|e| format!("zip 파일 열기 실패: {}", e))?;
-    let mut archive = zip::ZipArchive::new(file).map_err(|e| format!("zip 읽기 실패: {}", e))?;
-    check_archive_limits(&mut archive, DEFAULT_ZIP_LIMITS)?;
-
-    // 1. 래핑 구조 감지 (예: .minecraft/mods/... 형태)
-    let root_prefix = detect_vanilla_root_prefix(&mut archive);
     log::info!("바닐라 zip 루트 프리픽스: {:?}", root_prefix);
 
     // 2. versions/ 디렉토리에서 MC 버전 + 모드로더 파싱
-    let loader_info = detect_loader_from_zip(&mut archive, root_prefix.as_deref())?;
+    let loader_info = detect_loader_from_zip(&mut archive, root_prefix.as_deref(), cancel)?;
     if loader_info.mc_version.is_empty() {
         return Err("바닐라 ZIP에서 Minecraft 버전을 찾을 수 없습니다".to_string());
     }
@@ -181,6 +266,7 @@ where
 
     let mut output_names = crate::import_path::OutputNames::default();
     for i in 0..archive.len() {
+        check_cancelled(cancel)?;
         let entry = archive
             .by_index(i)
             .map_err(|e| format!("zip 엔트리 읽기 실패: {e}"))?;
@@ -211,6 +297,7 @@ where
     // 3. 게임 데이터만 선별 추출 → .minecraft/ 에 배치
     let total = archive.len();
     for i in 0..total {
+        check_cancelled(cancel)?;
         let mut entry = archive
             .by_index(i)
             .map_err(|e| format!("zip 엔트리 읽기 실패: {}", e))?;
@@ -249,7 +336,7 @@ where
             minecraft_output.create_dir(&stripped)?;
         } else {
             let mut outfile = minecraft_output.create_file(&stripped, false)?;
-            io::copy(&mut entry, &mut outfile).map_err(|e| format!("파일 쓰기 실패: {}", e))?;
+            copy_entry(&mut entry, &mut outfile, cancel)?;
         }
 
         on_progress(i + 1, total);
@@ -304,34 +391,6 @@ fn should_skip_vanilla_entry(name: &str) -> bool {
     name.ends_with("_msa_credentials.bin") || name.ends_with("_msa_credentials_microsoft_store.bin")
 }
 
-/// 바닐라 zip의 루트 프리픽스 감지 (예: ".minecraft/" 또는 "폴더명/.minecraft/")
-fn detect_vanilla_root_prefix(archive: &mut zip::ZipArchive<fs::File>) -> Option<String> {
-    const VANILLA_MARKERS: &[&str] = &["launcher_profiles.json", "launcher_settings.json"];
-
-    for i in 0..archive.len() {
-        let entry = match archive.by_index(i) {
-            Ok(e) => e,
-            Err(_) => continue,
-        };
-        let name = decode_zip_name(entry.name_raw(), entry.name());
-
-        for &marker in VANILLA_MARKERS {
-            // 최상위에 있으면 프리픽스 없음
-            if name == marker {
-                return None;
-            }
-            // "something/launcher_profiles.json" → 프리픽스 = "something/"
-            if name.ends_with(marker) {
-                let prefix = &name[..name.len() - marker.len()];
-                if !prefix.is_empty() {
-                    return Some(prefix.to_string());
-                }
-            }
-        }
-    }
-    None
-}
-
 /// 모드로더 종류
 #[derive(Debug, Clone)]
 pub enum ModLoader {
@@ -353,6 +412,7 @@ pub struct LoaderInfo {
 fn detect_loader_from_zip(
     archive: &mut zip::ZipArchive<fs::File>,
     root_prefix: Option<&str>,
+    cancel: &CancellationToken,
 ) -> Result<LoaderInfo, String> {
     use std::collections::HashSet;
     let mut seen = HashSet::new();
@@ -364,6 +424,7 @@ fn detect_loader_from_zip(
     };
 
     for i in 0..archive.len() {
+        check_cancelled(cancel)?;
         let entry = match archive.by_index(i) {
             Ok(e) => e,
             Err(_) => continue,
@@ -388,50 +449,88 @@ fn detect_loader_from_zip(
         return Err("versions/ 디렉토리에서 버전 정보를 찾을 수 없습니다".to_string());
     }
 
-    // 모드로더 버전 디렉토리 우선 탐색
+    // Never pick a release just because it happens to be first in the ZIP.
+    version_dirs.sort();
+    let selected = if version_dirs.len() > 1 {
+        selected_profile_version(archive, root_prefix).filter(|v| version_dirs.contains(v))
+    } else {
+        None
+    };
+    let mut loaders = Vec::new();
     for dir in &version_dirs {
-        if let Some(mut info) = parse_forge_version(dir)
+        if selected.as_ref().is_some_and(|id| id != dir) {
+            continue;
+        }
+        if let Some(info) = parse_forge_version(dir)
             .or_else(|| parse_fabric_version(dir))
             .or_else(|| parse_neoforge_version(dir))
             .or_else(|| parse_quilt_version(dir))
         {
-            // mc_version이 비어있으면 다단 fallback으로 결정
-            if info.mc_version.is_empty() {
-                // 1순위: 로더 폴더의 <dir>.json inheritsFrom (가장 정확)
-                let from_json = read_inherits_from(archive, root_prefix, dir);
-                // 2순위: 로더 종류별 버전 번호 규칙 추론
-                let inferred = from_json.or_else(|| match &info.loader {
-                    ModLoader::NeoForge(v) => infer_mc_from_neoforge(v),
-                    _ => None,
-                });
-                // 3순위: versions/ 디렉토리의 다른 릴리스 폴더 (로더 폴더 본인 제외)
-                info.mc_version = inferred.unwrap_or_else(|| {
-                    version_dirs
-                        .iter()
-                        .find(|v| v.as_str() != dir && is_release_version(v))
-                        .cloned()
-                        .unwrap_or_default()
-                });
-            }
-            if info.mc_version.is_empty() {
-                return Err("모드로더는 감지했으나 Minecraft 버전을 추론할 수 없습니다".to_string());
-            }
-            return Ok(info);
+            loaders.push((dir, info));
+        } else if dir.starts_with("fabric-loader-")
+            || dir.starts_with("neoforge-")
+            || dir.starts_with("quilt-loader-")
+            || dir.contains("-forge-")
+            || dir.contains("-neoforge-")
+        {
+            return Err(format!("모드 로더 버전 표기를 확인하세요: {dir}"));
         }
     }
-
-    // 모드로더가 없으면 순수 MC 버전 (스냅샷 등 제외하고 릴리스 우선)
-    let mc_version = version_dirs
+    let ambiguous = "Minecraft 실행 버전이 여러 개입니다. 사용할 프로필을 지정하거나 해당 버전만 포함한 ZIP을 준비하세요.";
+    if loaders.len() > 1 {
+        return Err(ambiguous.into());
+    }
+    let releases: Vec<_> = version_dirs
         .iter()
-        .find(|v| is_release_version(v))
-        .or_else(|| version_dirs.first())
-        .cloned()
-        .unwrap_or_default();
-
+        .filter(|dir| is_release_version(dir))
+        .collect();
+    if let Some((dir, mut info)) = loaders.pop() {
+        if info.mc_version.is_empty() {
+            info.mc_version = read_inherits_from(archive, root_prefix, dir)
+                .filter(|mc| !mc.trim().is_empty())
+                .or_else(|| match &info.loader {
+                    ModLoader::NeoForge(v) => infer_mc_from_neoforge(v),
+                    _ => None,
+                })
+                .or_else(|| (releases.len() == 1).then(|| releases[0].clone()))
+                .ok_or(
+                    "모드로더의 Minecraft 버전을 확인할 수 없습니다. 버전 정보를 확인해 주세요.",
+                )?;
+        }
+        return Ok(info);
+    }
+    let mc_version = if let Some(id) = selected {
+        id
+    } else if releases.len() == 1 {
+        releases[0].clone()
+    } else if version_dirs.len() == 1 {
+        version_dirs.remove(0)
+    } else {
+        return Err(ambiguous.into());
+    };
     Ok(LoaderInfo {
         mc_version,
         loader: ModLoader::Vanilla,
     })
+}
+
+fn selected_profile_version(
+    archive: &mut zip::ZipArchive<fs::File>,
+    root: Option<&str>,
+) -> Option<String> {
+    let name = format!("{}launcher_profiles.json", root.unwrap_or_default());
+    let entry = archive.by_name(&name).ok()?;
+    if entry.size() > 4 * 1024 * 1024 {
+        return None;
+    }
+    let metadata: serde_json::Value = serde_json::from_reader(io::BufReader::new(entry)).ok()?;
+    let active = metadata.get("selectedProfile")?.as_str()?;
+    metadata
+        .get("profiles")?
+        .get(active)?
+        .get("lastVersionId")?
+        .as_str()
+        .map(str::to_owned)
 }
 
 /// "1.16.5-forge-36.2.33" 또는 "1.16.5-rc1-forge-36.2.33" → LoaderInfo
@@ -456,7 +555,7 @@ fn parse_fabric_version(dir: &str) -> Option<LoaderInfo> {
     let dash = rest.rfind('-')?;
     let loader_ver = &rest[..dash];
     let mc_ver = &rest[dash + 1..];
-    if !mc_ver.is_empty() && mc_ver.contains('.') {
+    if !loader_ver.trim().is_empty() && mc_ver.contains('.') {
         Some(LoaderInfo {
             mc_version: mc_ver.to_string(),
             loader: ModLoader::Fabric(loader_ver.to_string()),
@@ -497,7 +596,7 @@ fn parse_quilt_version(dir: &str) -> Option<LoaderInfo> {
     let dash = rest.rfind('-')?;
     let loader_ver = &rest[..dash];
     let mc_ver = &rest[dash + 1..];
-    if !mc_ver.is_empty() && mc_ver.contains('.') {
+    if !loader_ver.trim().is_empty() && mc_ver.contains('.') {
         Some(LoaderInfo {
             mc_version: mc_ver.to_string(),
             loader: ModLoader::Quilt(loader_ver.to_string()),
@@ -655,6 +754,14 @@ fn select_prism_data_dir(
         ));
     }
 
+    // Prism checks UserData before portable.txt, including when a standard install exists.
+    let user_data = executable_dir.join("UserData");
+    if user_data.is_dir() {
+        if user_data.join("instances").is_dir() {
+            return Ok(user_data);
+        }
+        return Err("포터블 UserData에 instances가 없습니다. PrismLauncher를 한 번 실행하거나 데이터 폴더를 직접 선택하세요.".into());
+    }
     let portable = executable_dir.join("instances").is_dir();
     let normal = standard.join("instances").is_dir();
     if executable_dir.join("portable.txt").exists() {
@@ -725,6 +832,7 @@ where
     extract_zip_with_limits_named(zip_path, instances_dir, &instance_name, limits, on_progress)
 }
 
+#[cfg(test)]
 fn extract_zip_with_limits_named<F>(
     zip_path: &Path,
     instances_dir: &Path,
@@ -735,35 +843,31 @@ fn extract_zip_with_limits_named<F>(
 where
     F: Fn(usize, usize),
 {
-    if !matches!(detect_zip_type(zip_path)?, ZipType::PrismInstance) {
-        return Err("지원하지 않는 Prism 인스턴스 ZIP 형식입니다".to_string());
-    }
+    let cancel = CancellationToken::new();
+    let mut archive = open_checked_zip(zip_path, limits, &cancel)?;
+    let ZipType::PrismInstance(prefix) = detect_zip_type(&mut archive, &cancel)? else {
+        return Err("지원하지 않는 Prism 인스턴스 ZIP 형식입니다".into());
+    };
+    extract_prism(
+        archive,
+        instances_dir,
+        instance_name,
+        prefix,
+        &cancel,
+        on_progress,
+    )
+}
+
+fn extract_prism(
+    mut archive: zip::ZipArchive<fs::File>,
+    instances_dir: &Path,
+    instance_name: &str,
+    root_prefix: Option<String>,
+    cancel: &CancellationToken,
+    mut on_progress: impl FnMut(usize, usize),
+) -> Result<(), String> {
     if instance_name.is_empty() {
         return Err("파일이름에서 인스턴스 이름을 추출할 수 없습니다".to_string());
-    }
-
-    let file = fs::File::open(zip_path).map_err(|e| format!("zip 파일 열기 실패: {}", e))?;
-    let mut archive = zip::ZipArchive::new(file).map_err(|e| format!("zip 읽기 실패: {}", e))?;
-    check_archive_limits(&mut archive, limits)?;
-
-    // zip 구조 감지
-    let mut root_prefix: Option<String> = None;
-    {
-        for i in 0..archive.len() {
-            if let Ok(entry) = archive.by_index(i) {
-                let name = decode_zip_name(entry.name_raw(), entry.name());
-                if name == "instance.cfg" || name == "mmc-pack.json" {
-                    root_prefix = None;
-                    break;
-                }
-                if name.ends_with("/instance.cfg") || name.ends_with("/mmc-pack.json") {
-                    if let Some(pos) = name.find('/') {
-                        root_prefix = Some(format!("{}/", &name[..pos]));
-                    }
-                    break;
-                }
-            }
-        }
     }
 
     log::info!(
@@ -778,6 +882,7 @@ where
 
     let mut output_names = crate::import_path::OutputNames::default();
     for i in 0..archive.len() {
+        check_cancelled(cancel)?;
         let entry = archive
             .by_index(i)
             .map_err(|e| format!("zip 엔트리 읽기 실패: {e}"))?;
@@ -803,6 +908,7 @@ where
         crate::confined_output::ConfinedOutput::open(instances_dir)?.subdir(instance_name)?;
 
     for i in 0..total {
+        check_cancelled(cancel)?;
         let mut entry = archive
             .by_index(i)
             .map_err(|e| format!("zip 엔트리 읽기 실패: {}", e))?;
@@ -835,7 +941,7 @@ where
             instance_output.create_dir(&relative_name)?;
         } else {
             let mut outfile = instance_output.create_file(&relative_name, false)?;
-            io::copy(&mut entry, &mut outfile).map_err(|e| format!("파일 쓰기 실패: {}", e))?;
+            copy_entry(&mut entry, &mut outfile, cancel)?;
         }
 
         on_progress(i + 1, total);
@@ -848,7 +954,7 @@ where
         } else {
             "\n"
         };
-        let updated = content
+        let mut updated = content
             .lines()
             .map(|line| {
                 if line.starts_with("name=") {
@@ -859,6 +965,9 @@ where
             })
             .collect::<Vec<_>>()
             .join(eol);
+        if content.ends_with('\n') {
+            updated.push_str(eol);
+        }
         instance_output.write_file("instance.cfg", updated, true)?;
     }
 
@@ -1308,6 +1417,18 @@ mod tests {
         .unwrap_err();
         assert!(missing.contains("데이터 폴더"));
         assert!(missing.contains("Launcher Root"));
+        let user_data = portable.join("UserData");
+        fs::create_dir_all(&user_data).unwrap();
+        assert!(select_prism_data_dir(&exe, &standard, "").is_err());
+        fs::create_dir_all(user_data.join("instances")).unwrap();
+        assert_eq!(
+            select_prism_data_dir(&exe, &standard, "").unwrap(),
+            user_data
+        );
+        assert_eq!(
+            select_prism_data_dir(&exe, &standard, standard.to_str().unwrap()).unwrap(),
+            standard
+        );
     }
 
     #[test]
@@ -1504,6 +1625,116 @@ function Get-CimInstance { @(
         );
     }
 
+    fn write_pack(path: &Path, entries: &[(&str, &str)]) {
+        let mut zip = ZipWriter::new(fs::File::create(path).unwrap());
+        for (name, contents) in entries {
+            zip.start_file(*name, SimpleFileOptions::default()).unwrap();
+            zip.write_all(contents.as_bytes()).unwrap();
+        }
+        zip.finish().unwrap();
+    }
+
+    #[test]
+    fn wrapped_vanilla_accounts_marker_and_version_use_one_root() {
+        let dir = tempdir().unwrap();
+        let archive = dir.path().join("game.zip");
+        write_pack(
+            &archive,
+            &[
+                ("nested/.minecraft/launcher_accounts.json", "{}"),
+                ("nested/.minecraft/versions/1.21.1/1.21.1.json", "{}"),
+                ("nested/.minecraft/options.txt", "my options"),
+            ],
+        );
+        import_zip(
+            &archive,
+            dir.path(),
+            "game",
+            &CancellationToken::new(),
+            |_| {},
+        )
+        .unwrap();
+        let game = dir.path().join("game/.minecraft");
+        assert_eq!(fs::read(game.join("options.txt")).unwrap(), b"my options");
+        assert!(!game.join("launcher_accounts.json").exists());
+        assert!(fs::read_to_string(dir.path().join("game/mmc-pack.json"))
+            .unwrap()
+            .contains("1.21.1"));
+    }
+
+    #[test]
+    fn multiple_versions_follow_the_selected_profile_or_stop_regardless_of_order() {
+        let dir = tempdir().unwrap();
+        let archive = dir.path().join("game.zip");
+        for (i, (a, b)) in [("1.18.2", "1.21.1"), ("1.21.1", "1.18.2")]
+            .into_iter()
+            .enumerate()
+        {
+            let a = format!("versions/{a}/{a}.json");
+            let b = format!("versions/{b}/{b}.json");
+            let mut entries = [
+                ("launcher_profiles.json", "{}"),
+                (a.as_str(), "{}"),
+                (b.as_str(), "{}"),
+            ];
+            write_pack(&archive, &entries);
+            let error = import_zip(
+                &archive,
+                dir.path(),
+                "unknown",
+                &CancellationToken::new(),
+                |_| {},
+            )
+            .unwrap_err();
+            assert!(error.contains("버전이 여러 개"));
+            assert!(!dir.path().join("unknown").exists());
+            entries[0].1 =
+                r#"{"selectedProfile":"play","profiles":{"play":{"lastVersionId":"1.21.1"}}}"#;
+            write_pack(&archive, &entries);
+            let id = format!("valid-{i}");
+            import_zip(&archive, dir.path(), &id, &CancellationToken::new(), |_| {}).unwrap();
+            let metadata = fs::read_to_string(dir.path().join(id).join("mmc-pack.json")).unwrap();
+            assert!(metadata.contains("1.21.1") && !metadata.contains("1.18.2"));
+        }
+    }
+
+    #[test]
+    fn prism_metadata_must_share_a_single_root() {
+        let dir = tempdir().unwrap();
+        let archive = dir.path().join("pack.zip");
+        let mmc = r#"{"components":[{"uid":"net.minecraft","version":"1.21"}]}"#;
+        write_pack(
+            &archive,
+            &[("a/instance.cfg", "[General]"), ("b/mmc-pack.json", mmc)],
+        );
+        assert!(import_zip(
+            &archive,
+            dir.path(),
+            "pack",
+            &CancellationToken::new(),
+            |_| {}
+        )
+        .is_err());
+        assert!(!dir.path().join("pack").exists());
+        write_pack(
+            &archive,
+            &[
+                ("a/b/instance.cfg", "[General]\\nname=Old"),
+                ("a/b/mmc-pack.json", mmc),
+            ],
+        );
+        import_zip(
+            &archive,
+            dir.path(),
+            "pack",
+            &CancellationToken::new(),
+            |_| {},
+        )
+        .unwrap();
+        assert!(dir.path().join("pack/instance.cfg").is_file());
+        assert!(dir.path().join("pack/mmc-pack.json").is_file());
+    }
+
     #[test]
     fn unknown_zip_does_not_create_instance() {
         let root = tempdir().unwrap();
@@ -1605,4 +1836,17 @@ function Get-CimInstance { @(
             assert!(!root.path().join("escape.txt").exists());
         }
     }
+}
+
+#[test]
+fn many_entries_emit_at_most_one_update_per_percent() {
+    let mut values = Vec::new();
+    {
+        let mut update = distinct_percent(|n| values.push(n));
+        for i in 0..=20_000 {
+            update(i, 20_000);
+        }
+        update(20_000, 20_000);
+    }
+    assert_eq!(values, (1..=100).collect::<Vec<_>>());
 }

@@ -74,11 +74,18 @@ pub fn create_tray(
     Ok(())
 }
 
-fn open_settings_window(app_handle: &tauri::AppHandle) {
+pub fn open_settings_window(app_handle: &tauri::AppHandle) {
+    if let Err(error) = show_settings(app_handle) {
+        log::error!("설정 창 생성 실패: {error}");
+    }
+}
+
+pub fn show_settings(app_handle: &tauri::AppHandle) -> tauri::Result<()> {
     if let Some(window) = app_handle.get_webview_window("settings") {
+        window.unminimize().ok();
         window.show().ok();
         window.set_focus().ok();
-        return;
+        return Ok(());
     }
 
     tauri::WebviewWindowBuilder::new(
@@ -89,7 +96,8 @@ fn open_settings_window(app_handle: &tauri::AppHandle) {
     .title("Auto-Tong 설정")
     .inner_size(480.0, 520.0)
     .resizable(false)
+    .transparent(true)
     .center()
-    .build()
-    .ok();
+    .build()?;
+    Ok(())
 }
